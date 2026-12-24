@@ -24,6 +24,8 @@ tsh
 
 Your messages start with a cyan `❯`. The agent’s replies stream beside a green `●`. You can draft a follow-up while the agent works and send it once the turn ends. The agent keeps the conversation in memory until you exit.
 
+While shell commands run, the footer reads `working`. Chat shows each active command beside a gray `●`. Commands in the same shell call appear separately, with each pipeline kept together.
+
 ## Session diff
 
 Chat fills the terminal while there are no changes. After the initial scan, the footer shows `No changes this session` when space allows. Press Tab to inspect the diff at any time.

@@ -28,6 +28,7 @@ use crate::{
     session::SessionInfo,
 };
 
+mod command;
 mod diff_view;
 use diff_view::DiffView;
 
@@ -173,6 +174,7 @@ struct Chat {
     item_id: String,
     partial: String,
     status: String,
+    commands: Vec<(String, Vec<String>)>,
     scroll: u16,
     bottom: u16,
     page: u16,
@@ -306,6 +308,16 @@ impl Chat {
                 self.partial.push_str(&text);
                 self.status.clear();
             }
+            Update::CommandStarted { item_id, command } => {
+                if self.status != STOPPING {
+                    self.status.clear();
+                }
+                self.commands
+                    .push((item_id, command::running_lines(&command)));
+            }
+            Update::CommandFinished { item_id } => {
+                self.commands.retain(|(id, _)| id != &item_id);
+            }
             Update::Status(message) => self.status = message,
             Update::Prompt(prompt) => self.prompts.push_back(prompt),
             Update::Resolved(id) => {
@@ -318,6 +330,7 @@ impl Chat {
                 self.turn_id = None;
                 self.partial.clear();
                 self.status.clear();
+                self.commands.clear();
                 match result {
                     Ok(answer) => self.messages.push((Role::Agent, answer)),
                     Err(error) => self.error(error),
@@ -394,7 +407,7 @@ impl Chat {
             area
         };
         // Some terminals insert IME preedit text at the cursor, shifting the rest
-        // of that row. Keep both the diff and the empty-draft hint off input rows.
+        // of that row. Keep both the diff and the idle hint off input rows.
         let min_history = if side_by_side { 3 } else { 1 }; // Diff header, body and keys.
         let history = self.draw_input(frame, area, min_history);
         let history = if side_by_side {
@@ -425,12 +438,8 @@ impl Chat {
         let mut rules = Block::default()
             .borders(Borders::TOP | Borders::BOTTOM)
             .dark_gray();
-        if self.draft.text.is_empty() {
-            rules = rules.title_top(if self.turn_id.is_some() {
-                " Draft a follow-up… "
-            } else {
-                " Ask anything… "
-            });
+        if self.turn_id.is_none() && self.draft.text.is_empty() {
+            rules = rules.title_top(" Ask anything… ");
         }
         let [marker, editor] = Layout::horizontal([Constraint::Length(2), Constraint::Min(1)])
             .areas(rules.inner(input));
@@ -443,7 +452,6 @@ impl Chat {
         history
     }
 
-    // Leave long tool commands in the scrollable history so they can wrap.
     fn draw_footer(&self, frame: &mut Frame, area: Rect, info: &SessionInfo) -> bool {
         let model = plain_text(&info.model);
         let width = area.width as usize;
@@ -452,12 +460,12 @@ impl Chat {
             ("● ", "input required", Color::Yellow)
         } else if self.turn_id.is_none() {
             ("○ ", "idle", Color::DarkGray)
-        } else if self.waiting() {
+        } else if self.status == STOPPING {
+            ("● ", STOPPING, Color::Yellow)
+        } else if !self.commands.is_empty() || self.waiting() {
             ("● ", "working", Color::Cyan)
         } else if self.status.is_empty() {
             ("● ", "streaming", Color::Magenta)
-        } else if self.status == STOPPING {
-            ("● ", STOPPING, Color::Yellow)
         } else if plain_text(&self.status).width() + 3 + model.width() <= width {
             ("● ", self.status.as_str(), Color::Cyan)
         } else {
@@ -548,11 +556,16 @@ impl Chat {
         // Keep icons in their own column so wrapped text stays aligned.
         let mut height = 0u16;
         let mut paragraphs = Vec::new();
+        let commands = self
+            .commands
+            .iter()
+            .flat_map(|(_, lines)| lines.iter().map(|line| (Role::Status, line.as_str())));
         for (role, text) in self
             .messages
             .iter()
             .map(|(role, text)| (*role, text.as_str()))
             .chain(active)
+            .chain(commands)
         {
             let lines = text
                 .lines()
@@ -814,7 +827,7 @@ mod tests {
                 .trim_start()
                 .starts_with("● working · ")
         );
-        chat.update(Update::Status("Running cargo test".into()));
+        chat.update(Update::Status("Editing files…".into()));
         assert_status_color(&mut chat, Color::Cyan);
         chat.update(Update::Delta {
             item_id: "item".into(),
@@ -859,17 +872,31 @@ mod tests {
 
         chat.draft.insert("test");
         chat.started("turn1".into());
-        chat.update(Update::Status("Running cargo test".into()));
+        chat.update(Update::CommandStarted {
+            item_id: "cmd".into(),
+            command: "/bin/zsh -lc 'cargo test --locked'".into(),
+        });
         let screen = render(&mut chat, 80, 12);
         assert!(screen[0].contains("❯ test"));
-        assert!(screen[11].contains("● Running cargo test"));
+        assert_eq!(screen[2].trim(), "● Running cargo test --locked");
+        assert_eq!(screen[8].trim(), "─".repeat(78));
+        assert!(
+            screen[11]
+                .trim_start()
+                .starts_with("● working · /work/project")
+        );
         assert_eq!(screen.join("\n").matches("Running cargo test").count(), 1);
 
-        chat.update(Update::Status("Running cargo test --locked".into()));
         let screen = render(&mut chat, 22, 12);
         assert!(screen[2].contains("Running cargo test"));
         assert!(screen[11].trim_start().starts_with("● working"));
         assert!(screen[11].trim_end().ends_with("gpt-5.5"));
+        chat.update(Update::CommandFinished {
+            item_id: "cmd".into(),
+        });
+        let screen = render(&mut chat, 80, 12);
+        assert!(screen[2].trim().is_empty());
+        assert!(screen[11].contains("● working"));
         chat.update(Update::Delta {
             item_id: "item".into(),
             text: "done".into(),
@@ -877,6 +904,36 @@ mod tests {
         assert!(render(&mut chat, 22, 12)[11].contains("● streaming"));
         chat.update(Update::Finished(Ok("done".into())));
         assert!(render(&mut chat, 22, 12)[11].contains("○ idle"));
+    }
+
+    #[test]
+    fn commands_share_the_chat_pane_until_their_own_execution_finishes() {
+        let mut chat = chat_with_diff();
+        chat.draft.insert("test");
+        chat.started("turn1".into());
+        for (id, command) in [("a", "/bin/zsh -lc 'pwd; ls | wc -l'"), ("b", "cargo test")] {
+            chat.update(Update::CommandStarted {
+                item_id: id.into(),
+                command: command.into(),
+            });
+        }
+        let screen = render(&mut chat, 150, 18);
+        let entries: Vec<_> = screen
+            .iter()
+            .filter_map(|line| line.trim_start().strip_prefix("● Running "))
+            .map(|text| text.split('│').next().unwrap().trim())
+            .collect();
+        assert_eq!(entries, ["pwd", "ls | wc -l", "cargo test"]);
+        assert!(screen[17].trim_start().starts_with("● working · "));
+
+        chat.update(Update::CommandFinished {
+            item_id: "a".into(),
+        });
+        let screen = render(&mut chat, 150, 18).join("\n");
+        assert!(!screen.contains("Running pwd") && !screen.contains("Running ls"));
+        assert!(screen.contains("● Running cargo test"));
+        chat.update(Update::Finished(Ok("done".into())));
+        assert!(!render(&mut chat, 150, 18).join("\n").contains("Running"));
     }
 
     #[test]

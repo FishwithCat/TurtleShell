@@ -10,6 +10,8 @@ use crate::{
 
 pub enum Update {
     Delta { item_id: String, text: String },
+    CommandStarted { item_id: String, command: String },
+    CommandFinished { item_id: String },
     Status(String),
     Prompt(Prompt),
     Resolved(RequestId),
@@ -163,7 +165,12 @@ impl Session {
                         );
                         "Editing files…".into()
                     }
-                    "commandExecution" => format!("Running {}", field(item, "command")?),
+                    "commandExecution" if current(&p["turnId"]) => {
+                        return Ok(Some(Update::CommandStarted {
+                            item_id: field(item, "id")?.into(),
+                            command: field(item, "command")?.into(),
+                        }));
+                    }
                     "mcpToolCall" => format!(
                         "Calling {}.{}",
                         field(item, "server")?,
@@ -177,6 +184,11 @@ impl Session {
             }
             "item/completed" => {
                 match field(item, "type")? {
+                    "commandExecution" if current(&p["turnId"]) => {
+                        return Ok(Some(Update::CommandFinished {
+                            item_id: field(item, "id")?.into(),
+                        }));
+                    }
                     "agentMessage" if current(&p["turnId"]) => {
                         self.answer = Some(field(item, "text")?.into())
                     }
