@@ -1144,6 +1144,9 @@ mod tests {
     #[test]
     fn wheel_targets_the_visible_pane_without_changing_focus() {
         let mut chat = chat_with_diff();
+        chat.handle(key(KeyCode::Tab));
+        chat.handle(key(KeyCode::Right));
+        chat.handle(key(KeyCode::Tab));
         chat.messages.push((Role::Agent, "history\n".repeat(50)));
         for (w, h, x, y) in [(120, 18, 80, 6), (80, 24, 12, 19)] {
             let before = render(&mut chat, w, h);
@@ -1223,10 +1226,14 @@ mod tests {
         std::fs::write(&path, "").unwrap();
         refresh(&mut chat, &mut stream).await;
         let screen = render(&mut chat, 120, 18).join("\n");
-        assert!(screen.contains("Added  new.rs") && screen.contains("Empty file"));
+        assert!(screen.contains("▸ Added     new.rs") && !screen.contains("Empty file"));
+        assert!(screen.contains("Tab files"));
         assert!(!screen.contains("Session start") && !screen.contains("+0"));
         chat.handle(key(KeyCode::Char('!')));
         assert_eq!(chat.draft.text, "draft!");
+        chat.handle(key(KeyCode::Tab));
+        chat.handle(key(KeyCode::Enter));
+        assert!(render(&mut chat, 120, 18).join("\n").contains("Empty file"));
 
         std::fs::write(&path, "fn main() {}\n").unwrap();
         refresh(&mut chat, &mut stream).await;
@@ -1237,7 +1244,6 @@ mod tests {
                 .any(|s| s.trim_start().starts_with("1  fn main() {}"))
         );
         assert!(!screen.iter().any(|s| s.contains("Empty file")));
-        chat.handle(key(KeyCode::Tab));
         std::fs::remove_file(&path).unwrap();
         refresh(&mut chat, &mut stream).await;
         assert!(!chat.diff.focused);
@@ -1266,28 +1272,58 @@ mod tests {
         std::fs::remove_file(root.join("c")).unwrap();
         refresh(&mut chat, &mut stream).await;
 
-        let screen = render(&mut chat, 80, 30);
-        assert!(screen[15].contains("+2") && screen[15].contains("-2"));
-        assert!(screen[16].contains("Added  a"));
-        assert!(screen[17].contains(new) && !screen[17].contains('│'));
-        assert!(screen[18].contains("Modified  b"));
-        assert!(screen[19].contains("Session start") && screen[19].contains("Current"));
-        assert!(screen[20].contains("original") && screen[20].contains("replacement"));
-        assert!(screen[21].contains("Deleted  c"));
-        assert!(screen[22].contains(old) && !screen[22].contains('│'));
         chat.handle(key(KeyCode::Tab));
-        chat.handle(key(KeyCode::Down));
+        let list = render(&mut chat, 80, 30);
+        let header = usize::from(chat.diff_area.y);
+        let keys = usize::from(chat.diff_area.bottom()) - 1;
+        assert!(list[header].contains("+2") && list[header].contains("-2"));
+        assert!(list[header + 1].contains("▸ Added     a"));
+        assert!(list[header + 2].contains("▸ Modified  b"));
+        assert!(list[header + 3].contains("▸ Deleted   c"));
+        assert!(
+            list[header + 4..keys]
+                .iter()
+                .all(|row| row.trim().is_empty())
+        );
         chat.handle(key(KeyCode::Enter));
-        assert!(render(&mut chat, 80, 30)[28].contains("←→ pan"));
+        let added = render(&mut chat, 80, 30);
+        assert!(added[header + 2].contains(new) && !added[header + 2].contains('│'));
+        assert!(
+            added[header + 3..keys]
+                .iter()
+                .all(|row| row.trim().is_empty())
+        );
+        chat.handle(key(KeyCode::Enter));
+        assert_eq!(render(&mut chat, 80, 30), list);
+        chat.handle(key(KeyCode::Down));
+        let selected = render(&mut chat, 80, 30);
+        chat.handle(key(KeyCode::Enter));
+        let screen = render(&mut chat, 80, 30);
+        assert!(screen[header + 1].contains("▾ Modified  b"));
+        assert!(
+            screen[header + 2].contains("Session start") && screen[header + 2].contains("Current")
+        );
+        assert!(
+            screen[header + 3].contains("original") && screen[header + 3].contains("replacement")
+        );
+        assert!(
+            screen[header + 4..keys]
+                .iter()
+                .all(|row| row.trim().is_empty())
+        );
+        assert!(screen[keys].contains("←→ pan"));
         chat.handle(key(KeyCode::Right));
         let panned = render(&mut chat, 80, 30);
-        assert_ne!(panned[20], screen[20]);
-        assert_eq!(panned[17], screen[17]);
-        assert_eq!(panned[22], screen[22]);
+        assert_ne!(panned[header + 3], screen[header + 3]);
+        chat.handle(key(KeyCode::Enter));
+        assert_eq!(render(&mut chat, 80, 30), selected);
+        chat.handle(key(KeyCode::Down));
+        chat.handle(key(KeyCode::Enter));
+        let deleted = render(&mut chat, 80, 30);
+        assert!(deleted[header + 2].contains(old) && !deleted[header + 2].contains('│'));
         chat.handle(key(KeyCode::Esc));
-        chat.handle(key(KeyCode::Left));
         let folded = render(&mut chat, 80, 30);
-        assert!(folded[19].contains("Deleted  c"));
+        assert!(folded[header + 3].contains("❯▸ Deleted   c"));
         assert!(!folded.iter().any(|s| s.contains("Session start")));
     }
 
@@ -1309,6 +1345,8 @@ mod tests {
         )
         .unwrap();
         refresh(&mut chat, &mut stream).await;
+        chat.handle(key(KeyCode::Tab));
+        chat.handle(key(KeyCode::Right));
         for (width, height) in [(120, 18), (80, 24)] {
             let screen = render(&mut chat, width, height);
             assert!(screen.iter().any(|s| s.contains("keep typing")));
@@ -1323,7 +1361,6 @@ mod tests {
                     .any(|s| s.contains("1 - before") && s.contains("1 + after"))
             );
         }
-        chat.handle(key(KeyCode::Tab));
         chat.handle(key(KeyCode::Char('x')));
         assert_eq!(chat.handle(key(KeyCode::Left)), Action::None);
         let folded = render(&mut chat, 80, 24);

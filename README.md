@@ -38,12 +38,14 @@ TurtleShell checks the current directory about once a second and uses [similar](
 - **Deleted** files use the full diff width and mark each removed line with a red `-`.
 - **Modified** files show the original lines under **Session start** and the latest lines under **Current**. Green `+` marks additions and red `-` marks removals.
 
-Changed files stack vertically. Each header shows the file status and line counts. The cyan `❯` marks the selected file. Files start expanded (`▾`). Collapsed files (`▸`) keep their headers and still count toward session totals.
+The diff opens as a list of changed files. Each file starts collapsed (`▸`) and shows its status and line counts. Source text uses the terminal’s foreground and background colors.
 
-Press Tab to focus the file list. Use Up and Down to select a file, then press Enter to read it. Enter also expands a collapsed file. Press Esc once to return to the list and again to return to chat.
+Press Tab to focus the list. Use Up and Down to move the `❯` to a file, then press Enter to view just that file. Press Enter again or Esc to return to your place in the list. You can also preview files inline with Right (`▾`) and collapse them with Left.
 
 | Key | File list | File contents |
 | --- | --- | --- |
+| Enter | View the selected file | Return to the list |
+| Esc | Return to chat | Return to the list |
 | Up / Down | Select the previous or next file, wrapping at either end | Scroll one line within the selected file |
 | Left / Right | Collapse or expand the selected file | Scroll wide modified or deleted files horizontally |
 | Page Up / Page Down | Scroll the diff by one page | Scroll the selected file by one page |
