@@ -392,20 +392,12 @@ impl Chat {
             return;
         }
         let show_diff = self.diff.focused || !self.diff.is_empty();
-        let side_by_side = show_diff && area.width >= 96;
-        let area = if !show_diff || side_by_side {
-            area
-        } else if area.height >= 17 && area.width >= 38 {
-            let [chat, diff] =
-                Layout::vertical([Constraint::Percentage(50), Constraint::Fill(1)]).areas(area);
-            self.draw_diff(frame, diff);
-            chat
-        } else if self.diff.focused {
+        let side_by_side = show_diff && frame.area().width >= 180;
+        let stacked = show_diff && !side_by_side && area.height >= 17 && area.width >= 38;
+        if self.diff.focused && !side_by_side && !stacked {
             self.draw_diff(frame, area);
             return;
-        } else {
-            area
-        };
+        }
         // Some terminals insert IME preedit text at the cursor, shifting the rest
         // of that row. Keep both the diff and the idle hint off input rows.
         let min_history = if side_by_side { 3 } else { 1 }; // Diff header, body and keys.
@@ -419,6 +411,17 @@ impl Chat {
             .areas(history);
             frame.render_widget(Block::new().borders(Borders::RIGHT).dark_gray(), divider);
             self.draw_diff(frame, diff);
+            chat
+        } else if stacked {
+            let (diff_share, chat_share) = if self.diff.focused { (4, 1) } else { (3, 2) };
+            let [diff, divider, chat] = Layout::vertical([
+                Constraint::Fill(diff_share),
+                Constraint::Length(1),
+                Constraint::Fill(chat_share),
+            ])
+            .areas(history);
+            self.draw_diff(frame, diff);
+            frame.render_widget(Block::new().borders(Borders::TOP).dark_gray(), divider);
             chat
         } else {
             history
@@ -578,7 +581,8 @@ impl Chat {
             paragraphs.push((height, count, role, paragraph));
             height = height.saturating_add(count).saturating_add(1);
         }
-        let bottom = height.saturating_sub(area.height.max(2));
+        // The last message doesn't need a spacer above the input border.
+        let bottom = height.saturating_sub(1).saturating_sub(area.height);
         if self.scroll == self.bottom || self.scroll > bottom {
             self.scroll = bottom;
         }
@@ -917,23 +921,25 @@ mod tests {
                 command: command.into(),
             });
         }
-        let screen = render(&mut chat, 150, 18);
-        let entries: Vec<_> = screen
-            .iter()
-            .filter_map(|line| line.trim_start().strip_prefix("● Running "))
-            .map(|text| text.split('│').next().unwrap().trim())
-            .collect();
-        assert_eq!(entries, ["pwd", "ls | wc -l", "cargo test"]);
-        assert!(screen[17].trim_start().starts_with("● working · "));
+        for width in [150, 180] {
+            let screen = render(&mut chat, width, 18);
+            let entries: Vec<_> = screen
+                .iter()
+                .filter_map(|line| line.trim_start().strip_prefix("● Running "))
+                .map(|text| text.split('│').next().unwrap().trim())
+                .collect();
+            assert_eq!(entries, ["pwd", "ls | wc -l", "cargo test"]);
+            assert!(screen[17].trim_start().starts_with("● working · "));
+        }
 
         chat.update(Update::CommandFinished {
             item_id: "a".into(),
         });
-        let screen = render(&mut chat, 150, 18).join("\n");
+        let screen = render(&mut chat, 180, 18).join("\n");
         assert!(!screen.contains("Running pwd") && !screen.contains("Running ls"));
         assert!(screen.contains("● Running cargo test"));
         chat.update(Update::Finished(Ok("done".into())));
-        assert!(!render(&mut chat, 150, 18).join("\n").contains("Running"));
+        assert!(!render(&mut chat, 180, 18).join("\n").contains("Running"));
     }
 
     #[test]
@@ -1104,6 +1110,51 @@ mod tests {
     }
 
     #[test]
+    fn stacked_diff_grows_on_focus_without_moving_the_draft() {
+        let mut chat = chat_with_diff();
+        chat.messages
+            .push((Role::Agent, "history\n".repeat(30) + "latest reply"));
+        chat.draft.insert("first\nsecond\nthird");
+        let before = render(&mut chat, 120, 32);
+        assert_eq!(chat.diff_area, Rect::new(1, 0, 118, 15));
+        assert!(before[0].contains("Session diff"));
+        assert_eq!(before[15].trim(), "─".repeat(118));
+        assert!(before[25].contains("latest reply"));
+        assert!(before[27].contains("❯ first") && before[29].contains("third"));
+
+        chat.handle(key(KeyCode::Tab));
+        let focused = render(&mut chat, 120, 32);
+        assert_eq!(chat.diff_area, Rect::new(1, 0, 118, 20));
+        assert_eq!(focused[25..31], before[25..31]);
+        chat.handle(key(KeyCode::Tab));
+        assert_eq!(render(&mut chat, 120, 32), before);
+    }
+
+    #[test]
+    fn resizing_switches_between_stacked_wide_and_single_pane_views() {
+        let mut chat = chat_with_diff();
+        chat.messages.push((Role::Agent, "reply".into()));
+        chat.draft.insert("draft");
+        render(&mut chat, 179, 24);
+        assert_eq!(chat.diff_area.width, 177);
+        let wide = render(&mut chat, 180, 24);
+        assert!(wide[0].contains("reply") && wide[0].contains("Session diff"));
+        assert_eq!(chat.diff_area.right(), 179);
+        assert_eq!(chat.diff_area.height, 20);
+        for (w, h) in [(120, 17), (39, 24)] {
+            let small = render(&mut chat, w, h);
+            assert!(chat.diff_area.is_empty());
+            assert!(small[0].contains("reply"));
+            chat.handle(key(KeyCode::Tab));
+            let diff = render(&mut chat, w, h);
+            assert_eq!(chat.diff_area, Rect::new(1, 0, w - 2, h - 1));
+            assert!(diff[0].contains("Session diff"));
+            chat.handle(key(KeyCode::Esc));
+            assert_eq!(render(&mut chat, w, h), small);
+        }
+    }
+
+    #[test]
     fn draft_leaves_room_for_ime_composition_after_the_cursor() {
         let mut chat = chat_with_diff();
         chat.started("turn1".into());
@@ -1137,7 +1188,7 @@ mod tests {
             if height > 7 {
                 assert_eq!(buffer[(95, y - 1)].symbol(), "中");
             }
-            assert!(chat.diff_area.height >= 3);
+            assert_eq!(chat.diff_area.is_empty(), height < 18);
         }
     }
 
@@ -1148,7 +1199,7 @@ mod tests {
         chat.handle(key(KeyCode::Right));
         chat.handle(key(KeyCode::Tab));
         chat.messages.push((Role::Agent, "history\n".repeat(50)));
-        for (w, h, x, y) in [(120, 18, 80, 6), (80, 24, 12, 19)] {
+        for (w, h, x, y) in [(120, 18, 80, 6), (80, 24, 12, 5), (180, 24, 100, 6)] {
             let before = render(&mut chat, w, h);
             assert!(
                 before[h as usize - 1]
@@ -1162,8 +1213,10 @@ mod tests {
             assert_eq!(chat.scroll, offset);
             assert!(!chat.diff.focused);
             chat.handle(key(KeyCode::Tab));
-            chat.handle(wheel(MouseEventKind::ScrollUp, 12, 4));
-            assert_eq!(chat.scroll, offset - 1);
+            render(&mut chat, w, h);
+            let focused_offset = chat.scroll;
+            chat.handle(wheel(MouseEventKind::ScrollUp, 12, h - 5));
+            assert_eq!(chat.scroll, focused_offset - 1);
             assert!(chat.diff.focused);
             chat.handle(key(KeyCode::Esc));
         }

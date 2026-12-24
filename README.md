@@ -30,7 +30,9 @@ While shell commands run, the footer reads `working`. Chat shows each active com
 
 Chat fills the terminal while there are no changes. After the initial scan, the footer shows `No changes this session` when space allows. Press Tab to inspect the diff at any time.
 
-Edits made by Codex or in your editor open the diff alongside chat without interrupting your draft. On narrower screens the diff sits below chat. On very small screens, press Tab to switch views. Undo the last change to return to full-screen chat.
+Edits made by Codex or in your editor open the diff above chat. The diff takes 60% of the space above the input box and grows to 80% when you press Tab to focus it. Press Tab again to return to chat. The input box stays at the bottom. Undo the last change to return to full-screen chat.
+
+At 180 columns or wider, the diff sits to the right of chat. On smaller terminals without room to stack both panes (under 40 columns or 18 rows), Tab switches between full-screen views.
 
 TurtleShell checks the current directory about once a second and uses [similar](https://github.com/mitsuhiko/similar) to compare files with their contents at startup. The comparison spans all turns and excludes edits already present at startup.
 
