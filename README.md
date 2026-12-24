@@ -15,7 +15,7 @@ cargo install --path . --locked
 
 TurtleShell uses your local Codex configuration and login. Run `codex login` if needed. If you set `CODEX_API_KEY`, TurtleShell asks the CLI to use in-memory credential storage and checks that setting before sending the key through stdin.
 
-Start a chat from the directory you want to work in. Both the agent and the session diff use the directory where you launch `tsh`, even inside a project subdirectory.
+Start a chat from the directory you want to work in. The agent works in the directory where you launch `tsh`. Inside a Git worktree, the diff covers the entire repository, even when you start in a subdirectory.
 
 ```sh
 cd /path/to/project
@@ -26,21 +26,24 @@ Your messages start with a cyan `❯`. The agent’s replies stream beside a gre
 
 While shell commands run, the footer reads `working`. Chat shows each active command beside a gray `●`. Commands in the same shell call appear separately, with each pipeline kept together.
 
-## Session diff
+## Git diff
 
-Chat fills the terminal while there are no changes. After the initial scan, the footer shows `No changes this session` when space allows. Press Tab to inspect the diff at any time.
+TurtleShell checks `git status` about once a second. The list includes staged, unstaged and untracked files, including changes made before startup. Git’s ignore rules apply. Outside a Git worktree or without Git on your `PATH`, the diff and its shortcuts stay hidden.
 
-Edits made by Codex or in your editor open the diff above chat. The diff takes 60% of the space above the input box and grows to 80% when you press Tab to focus it. Press Tab again to return to chat. The input box stays at the bottom. Undo the last change to return to full-screen chat.
+Each path appears once. TurtleShell uses [similar](https://github.com/mitsuhiko/similar) to compare the last commit (`HEAD`) with the current working file. If staged and unstaged edits cancel each other out, the file stays listed with a note. Before the first commit, files appear as additions.
+
+Chat fills the terminal when the working tree is clean. The footer shows `Working tree clean` when space allows. Committing or reverting the last change closes the diff automatically.
+
+With changes, the diff opens above chat and takes 60% of the space above the input box. Press Tab to focus it and expand it to 80%. Press Tab again to return to chat. The input box stays at the bottom.
 
 At 180 columns or wider, the diff sits to the right of chat. On smaller terminals without room to stack both panes (under 40 columns or 18 rows), Tab switches between full-screen views.
 
-TurtleShell checks the current directory about once a second and uses [similar](https://github.com/mitsuhiko/similar) to compare files with their contents at startup. The comparison spans all turns and excludes edits already present at startup.
-
-- **Added** files (green `A`) use the terminal’s default colors and wrap long lines to fit the pane. Line numbers appear once per source line. A new empty file shows `Empty file` until you save content.
+- **Added** files (green `A`) wrap long lines to fit the pane. Line numbers appear once per source line. A new empty file shows `Empty file` until you save content.
 - **Deleted** files (red `U`) use the full diff width and mark each removed line with a red `-`.
-- **Modified** files (yellow `M`) show the original lines under **Session start** and the latest lines under **Current**. Green `+` marks additions and red `-` marks removals.
+- **Modified** files (yellow `M`) show the original lines under **HEAD** and the latest lines under **Current**. Green `+` marks additions and red `-` marks removals.
+- **Renamed** files (cyan `R`) show `old path → new path`. A pure rename stays on one line. Enter and Right open a comparison only when the content changed. TurtleShell uses Git’s rename detection and also pairs unstaged deletions with byte-identical untracked files. An unstaged move with edits can appear as a deletion and an addition until Git recognizes the rename.
 
-The diff opens as a list of changed files. Each file starts collapsed and shows its status and line counts. Source text uses the terminal’s foreground and background colors.
+The diff opens as a list of changed files. Each file starts collapsed and shows its status and line counts. Added text appears in green, removed text in red, and unchanged text in the terminal’s default color. All lines keep the terminal’s background.
 
 Press Tab to focus the list. Use Up and Down to move the `❯` to a file, then press Enter to view just that file. Press Enter again or Esc to return to your place in the list. You can also preview files inline with Right and collapse them with Left.
 
@@ -68,7 +71,7 @@ Use the mouse wheel or trackpad to scroll the pane under the pointer without cha
 | Esc in chat | Cancel an active reply or exit an idle chat |
 | Ctrl+C | Exit at any time |
 
-The snapshot stays in memory and includes untracked files. TurtleShell respects `.gitignore` and `.ignore`, skips `.git` and symlinks, and reports unreadable paths as skipped. Binary files, non-UTF-8 files, files over 50,000 lines, and files beyond the 64 MiB text snapshot budget get a summary. For files over 1 MiB, TurtleShell checks only size and modification time, so restoring their original contents can still leave them listed.
+Binary files, non-UTF-8 files, files over 1 MiB or 50,000 lines, submodule changes and unresolved conflicts get a summary. For symlinks, the diff shows the link target path.
 
 ## Single prompts
 
@@ -94,6 +97,6 @@ TurtleShell uses the tools offered by the local Codex CLI for your model, accoun
 
 ## Development
 
-Run `cargo run --locked` to start a chat or `cargo build --release --locked` to build `target/release/tsh`. Run `cargo test --locked` for unit tests and, on Unix, offline integration tests that simulate the app server. Building and testing require only the Rust dependencies from crates.io.
+Run `cargo run --locked` to start a chat or `cargo build --release --locked` to build `target/release/tsh`. Run `cargo test --locked` for unit tests and, on Unix, offline integration tests that simulate the app server. The diff tests use Git on your `PATH` and run in temporary repositories.
 
-The entry point is [src/main.rs](src/main.rs). [src/rpc.rs](src/rpc.rs) manages the child process and newline-delimited JSON-RPC messages. [src/session.rs](src/session.rs) handles threads, turns and notifications. [src/prompt.rs](src/prompt.rs) presents the [supported server requests](src/prompt/request.rs). The chat screen and input controls are in [src/tui.rs](src/tui.rs). [src/diff.rs](src/diff.rs) tracks session changes and [src/tui/diff_view.rs](src/tui/diff_view.rs) renders them.
+The entry point is [src/main.rs](src/main.rs). [src/rpc.rs](src/rpc.rs) manages the child process and newline-delimited JSON-RPC messages. [src/session.rs](src/session.rs) handles threads, turns and notifications. [src/prompt.rs](src/prompt.rs) presents the [supported server requests](src/prompt/request.rs). The chat screen and input controls are in [src/tui.rs](src/tui.rs). [src/diff.rs](src/diff.rs) tracks uncommitted Git changes and [src/tui/diff_view.rs](src/tui/diff_view.rs) renders them.

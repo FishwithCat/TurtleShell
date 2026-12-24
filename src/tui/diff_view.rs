@@ -18,12 +18,12 @@ use crate::diff::{Compact, FileDiff, FileStatus, Report, Row};
 
 const GUTTER: u16 = 8;
 const MAX_ALIGNED_PATH: usize = 48;
-const SESSION_TITLE: &str = " Session diff";
+const DIFF_TITLE: &str = " Git diff";
 
 #[derive(Default)]
 enum Scan {
     #[default]
-    Reading,
+    Hidden,
     Ready,
     Failed(String),
 }
@@ -90,7 +90,7 @@ impl FileLayout {
                 }
                 if line.width > gutter {
                     let area = Rect::new(line.x + gutter, line.y, line.width - gutter, 1);
-                    frame.render_widget(plain_text(&text[byte..end]), area);
+                    frame.render_widget(plain_text(&text[byte..end]).green(), area);
                 }
             }
             Row::Lines { after: None, .. } => {}
@@ -149,7 +149,6 @@ pub(super) struct DiffView {
     scroll: usize,
     height: usize,
     horizontal: u16,
-    skipped: usize,
     widest_single: u16,
     widest_split: u16,
     rows: usize,
@@ -164,12 +163,8 @@ impl DiffView {
 
     pub fn empty_status(&self, available: usize) -> String {
         let (status, compact) = match &self.scan {
-            Scan::Reading => ("Reading session files…".into(), "Reading…"),
-            Scan::Ready if self.skipped > 0 => (
-                format!("No changes this session · {} skipped", self.skipped),
-                "Files skipped",
-            ),
-            Scan::Ready => ("No changes this session".into(), "No changes"),
+            Scan::Hidden => return String::new(),
+            Scan::Ready => (String::from("Working tree clean"), "Clean"),
             Scan::Failed(error) => (format!("Diff unavailable · {error}"), "Diff unavailable"),
         };
         if plain_text(&status).width() <= available {
@@ -181,7 +176,8 @@ impl DiffView {
 
     pub fn update(&mut self, result: anyhow::Result<Report>) {
         match result {
-            Ok(Report { files, skipped }) => {
+            Ok(Report { in_repo: false, .. }) => *self = Self::default(),
+            Ok(Report { files, .. }) => {
                 // Anchor the viewport to a path when earlier files change size or disappear.
                 let mut source = (0, 0);
                 let mut above = 0;
@@ -203,9 +199,18 @@ impl DiffView {
                         }
                     };
                 }
-                self.expanded
-                    .retain(|path| files.binary_search_by(|f| f.path.cmp(path)).is_ok());
-                self.skipped = skipped;
+                self.expanded.retain(|path| {
+                    files
+                        .binary_search_by(|f| f.path.cmp(path))
+                        .is_ok_and(|index| !files[index].rows.is_empty())
+                });
+                if files
+                    .get(self.selected)
+                    .is_some_and(|file| file.rows.is_empty())
+                {
+                    self.list_offset = None;
+                    self.horizontal = 0;
+                }
                 self.scan = Scan::Ready;
                 if files.is_empty() && !self.files.is_empty() {
                     self.focused = false;
@@ -260,7 +265,7 @@ impl DiffView {
                 if file.status == FileStatus::Added {
                     layout.wrap(file, self.width);
                 } else if split_columns(file) {
-                    self.rows += 1; // Session start / Current labels
+                    self.rows += 1; // HEAD / Current labels
                     self.widest_split = self.widest_split.max(layout.width(file));
                 } else {
                     self.widest_single = self.widest_single.max(file.width);
@@ -290,6 +295,9 @@ impl DiffView {
     }
 
     pub fn toggle_focus(&mut self) {
+        if matches!(self.scan, Scan::Hidden) {
+            return;
+        }
         self.focused = !self.focused;
         self.show_list();
     }
@@ -339,6 +347,8 @@ impl DiffView {
                     .clamp(start.saturating_sub(self.height.saturating_sub(1)), start);
                 self.horizontal = 0;
             }
+            KeyCode::Enter | KeyCode::Right
+                if n > 0 && self.files[self.selected].rows.is_empty() => {}
             KeyCode::Enter if n > 0 => {
                 let start = self.layouts[self.selected].start;
                 self.list_offset = Some(self.scroll as isize - start as isize);
@@ -419,9 +429,9 @@ impl DiffView {
             Constraint::Fill(1),
         ])
         .areas(area);
-        frame.render_widget(SESSION_TITLE.bold(), header);
+        frame.render_widget(DIFF_TITLE.bold(), header);
         self.summary
-            .draw_counts(frame, header, SESSION_TITLE.len(), None);
+            .draw_counts(frame, header, DIFF_TITLE.len(), None);
 
         if self.width != area.width {
             // Keep the first visible source line in place when wrapping changes.
@@ -492,7 +502,7 @@ impl DiffView {
             let split = split_columns(file);
             if split {
                 let Some(labels) = lines.next() else { break };
-                frame.render_widget(" Session start".bold(), left.intersection(labels));
+                frame.render_widget(" HEAD".bold(), left.intersection(labels));
                 frame.render_widget("│".dark_gray(), rule.intersection(labels));
                 frame.render_widget(" Current".bold(), right.intersection(labels));
             }
@@ -552,9 +562,6 @@ impl DiffView {
         } else {
             format!("{n} files")
         };
-        if self.skipped > 0 && n > 0 {
-            summary.push_str(&format!(" · {} skipped", self.skipped));
-        }
         let (top, bottom) = self.scroll_bounds();
         if let Some(percent) = ((self.scroll - top) * 100).checked_div(bottom - top)
             && keys.width as usize >= summary.len() + 66
@@ -574,6 +581,8 @@ impl DiffView {
             " Tab files"
         } else if n == 0 {
             " Tab chat"
+        } else if self.files[self.selected].rows.is_empty() {
+            " ↑↓ file · Esc chat"
         } else if self.in_content() {
             if self.files[self.selected].compact.is_some() {
                 toggle = if self.show_all {
@@ -610,7 +619,20 @@ fn added_gutter(file: &FileDiff) -> u16 {
 }
 
 fn split_columns(file: &FileDiff) -> bool {
-    file.status == FileStatus::Modified && matches!(file.rows.first(), Some(Row::Lines { .. }))
+    matches!(file.status, FileStatus::Modified | FileStatus::Renamed(_))
+        && matches!(file.rows.first(), Some(Row::Lines { .. }))
+}
+
+const RENAME_ARROW: &str = " → ";
+
+fn name_width(file: &FileDiff) -> usize {
+    let width = plain_text(&file.path.to_string_lossy()).width();
+    match &file.status {
+        FileStatus::Renamed(old) => {
+            width + RENAME_ARROW.width() + plain_text(&old.to_string_lossy()).width()
+        }
+        _ => width,
+    }
 }
 
 #[derive(Default)]
@@ -625,12 +647,12 @@ impl DiffSummary {
         // A very long path can extend past the shared column without moving every count.
         let path_width = files
             .iter()
-            .map(|file| plain_text(&file.path.to_string_lossy()).width())
+            .map(|file| name_width(file))
             .filter(|&width| width <= MAX_ALIGNED_PATH)
             .max()
             .unwrap_or_default();
         Self {
-            title_width: SESSION_TITLE.len().max("❯ M ".width() + path_width),
+            title_width: DIFF_TITLE.len().max("❯ M ".width() + path_width),
             added: files.iter().map(|file| file.added).sum(),
             removed: files.iter().map(|file| file.removed).sum(),
         }
@@ -645,7 +667,7 @@ impl DiffSummary {
     ) -> Rect {
         let (added, removed, min_title) = match file {
             Some(file) => (file.added, file.removed, 22),
-            None => (self.added, self.removed, SESSION_TITLE.len() + 1),
+            None => (self.added, self.removed, DIFF_TITLE.len() + 1),
         };
         if added == 0 && removed == 0 {
             return area;
@@ -688,19 +710,44 @@ impl DiffSummary {
             FileStatus::Added => " A ".green(),
             FileStatus::Deleted => " U ".red(),
             FileStatus::Modified => " M ".yellow(),
+            FileStatus::Renamed(_) => " R ".cyan(),
         };
         let status = Line::from(vec![pointer.into(), label]);
-        let path = file.path.to_string_lossy();
-        let path = Line::from(plain_text(&path));
-        let path = if selected { path.bold() } else { path };
-        let area = self.draw_counts(frame, area, status.width() + path.width(), Some(file));
+        let area = self.draw_counts(frame, area, status.width() + name_width(file), Some(file));
         let width = area.width.saturating_sub(status.width() as u16);
         frame.render_widget(status, area);
-        let name = Rect {
+        let mut name = Rect {
             x: area.right() - width,
             width,
             ..area
         };
+        let path = file.path.to_string_lossy();
+        let path = Line::from(plain_text(&path));
+        let path = if selected { path.bold() } else { path };
+        // Keep both filenames visible when the directories need truncating.
+        if let FileStatus::Renamed(old) = &file.status
+            && width as usize >= RENAME_ARROW.width() + 4
+        {
+            let old = old.to_string_lossy();
+            let old = Line::from(plain_text(&old)).style(path.style);
+            let space = width as usize - RENAME_ARROW.width();
+            let left = old
+                .width()
+                .min((space / 2).max(space.saturating_sub(path.width())));
+            let left = Rect {
+                width: left as u16,
+                ..name
+            };
+            super::draw_path(frame, left, old);
+            let arrow = Rect {
+                x: left.right(),
+                width: RENAME_ARROW.width() as u16,
+                ..name
+            };
+            frame.render_widget(RENAME_ARROW, arrow);
+            name.width = name.right() - arrow.right();
+            name.x = arrow.right();
+        }
         super::draw_path(frame, name, path);
     }
 }
@@ -713,8 +760,9 @@ fn draw_line(
     marker: Option<(&str, Color)>,
     offset: u16,
 ) {
-    // Keep the terminal's foreground/background pair for the source text.
+    let mut content = plain_text(text);
     let gutter = if let Some((sign, color)) = marker {
+        content = content.fg(color);
         Line::from(vec![
             format!("{number:>5} ").bold(),
             sign.fg(color),
@@ -723,13 +771,17 @@ fn draw_line(
     } else {
         Line::from(format!("{number:>5}   ")).dark_gray()
     };
-    frame.render_widget(gutter, area);
+    let gutter_area = Rect {
+        width: area.width.min(GUTTER),
+        ..area
+    };
+    frame.render_widget(gutter, gutter_area);
     if area.width <= GUTTER {
         return;
     }
     area.x += GUTTER;
     area.width -= GUTTER;
-    let content = Paragraph::new(plain_text(text)).scroll((0, offset));
+    let content = Paragraph::new(content).scroll((0, offset));
     frame.render_widget(content, area);
 }
 
@@ -760,7 +812,7 @@ mod tests {
                     })
                 })
                 .collect(),
-            skipped: 0,
+            in_repo: true,
         }
     }
 
@@ -793,7 +845,7 @@ mod tests {
         view.update(Ok(changes));
         for width in [40, 240] {
             let rows = render_at_width(&mut view, width, 6);
-            assert_eq!(rows[0].trim_end(), " Session diff         +11  -22");
+            assert_eq!(rows[0].trim_end(), " Git diff             +11  -22");
             assert_eq!(rows[1].trim_end(), "  A a.rs              +10");
             assert_eq!(rows[2].trim_end(), "  M src/文 件 /main.rs   +1   -2");
             assert_eq!(rows[3].trim_end(), "  U z.rs                   -20");
@@ -806,13 +858,24 @@ mod tests {
         let mut view = DiffView::default();
         view.update(Ok(report(&[("a.rs", 1), (&long, 2)])));
         let wide = render_at_width(&mut view, 240, 5);
-        assert_eq!(wide[1].trim_end(), "  A a.rs       +1");
+        assert_eq!(wide[1].trim_end(), "  A a.rs   +1");
         assert_eq!(wide[2].trim_end(), format!("  A {long}  +2"));
         let narrow = render_at_width(&mut view, 28, 5);
         assert!(narrow[2].starts_with("  A …"));
         assert!(narrow[2].ends_with("file.rs +2 "));
         let tiny = render_at_width(&mut view, 16, 5);
         assert!(tiny[2].ends_with("file.rs"));
+    }
+
+    #[test]
+    fn narrow_renames_keep_both_filenames_visible() {
+        let mut changes = report(&[("src/long/module/new.rs", 0)]);
+        Arc::get_mut(&mut changes.files[0]).unwrap().status =
+            FileStatus::Renamed("src/long/module/old.rs".into());
+        let mut view = DiffView::default();
+        view.update(Ok(changes));
+        let row = &render_at_width(&mut view, 29, 5)[1];
+        assert!(row.contains("old.rs → …") && row.ends_with("new.rs"));
     }
 
     #[test]
@@ -824,6 +887,7 @@ mod tests {
             (FileStatus::Added, "A", Color::Green),
             (FileStatus::Deleted, "U", Color::Red),
             (FileStatus::Modified, "M", Color::Yellow),
+            (FileStatus::Renamed("a".into()), "R", Color::Cyan),
         ] {
             file.status = status;
             terminal
@@ -837,7 +901,7 @@ mod tests {
                 assert_eq!(buffer[(2, y)].symbol(), letter);
                 assert_eq!(buffer[(2, y)].fg, color);
                 let path = &buffer[(4, y)];
-                assert_eq!(path.symbol(), "f");
+                assert_eq!(path.symbol(), if letter == "R" { "a" } else { "f" });
                 assert_eq!(path.bg, Color::Reset);
                 assert!(!path.modifier.contains(Modifier::REVERSED));
                 assert_eq!(path.modifier.contains(Modifier::BOLD), y == 1);
@@ -895,8 +959,8 @@ mod tests {
     #[test]
     fn collapsed_headers_are_selectable_without_scrolling() {
         let mut view = DiffView::default();
-        view.toggle_focus();
         view.update(Ok(report(&[("a", 88), ("b", 86)])));
+        view.toggle_focus();
         assert!(render(&mut view, 10)[1].contains("❯ A a"));
         view.handle(KeyCode::Down);
         assert!(render(&mut view, 10)[2].contains("❯ A b"));
@@ -911,8 +975,8 @@ mod tests {
     #[test]
     fn enter_toggles_between_the_list_and_one_scrollable_file() {
         let mut view = DiffView::default();
-        view.toggle_focus();
         view.update(Ok(report(&[("a", 10), ("b", 12), ("c", 10)])));
+        view.toggle_focus();
         render(&mut view, 8);
         view.handle(KeyCode::Down);
         let list = render(&mut view, 8);
@@ -946,7 +1010,6 @@ mod tests {
     #[test]
     fn enter_restores_the_scrolled_list_and_inline_preview() {
         let mut view = DiffView::default();
-        view.toggle_focus();
         view.update(Ok(report(&[
             ("a", 1),
             ("b", 1),
@@ -954,6 +1017,7 @@ mod tests {
             ("d", 20),
             ("e", 1),
         ])));
+        view.toggle_focus();
         render(&mut view, 5);
         for _ in 0..3 {
             view.handle(KeyCode::Down);
@@ -980,8 +1044,8 @@ mod tests {
     #[test]
     fn navigation_and_folds_follow_paths_during_refresh_and_resize() {
         let mut view = DiffView::default();
-        view.toggle_focus();
         view.update(Ok(report(&[("b", 30), ("c", 15), ("d", 2)])));
+        view.toggle_focus();
         render(&mut view, 10);
         view.handle(KeyCode::Down);
         assert!(render(&mut view, 10)[2].contains("❯ A c"));
@@ -1015,7 +1079,7 @@ mod tests {
         ] {
             view.handle(key);
         }
-        assert!(render(&mut view, 7)[3].contains("No changes this session"));
+        assert!(render(&mut view, 7)[3].contains("Working tree clean"));
     }
 
     #[test]
@@ -1054,8 +1118,8 @@ mod tests {
     }
 
     #[test]
-    fn changed_lines_preserve_terminal_contrast_and_color_only_the_sign() {
-        let mut terminal = Terminal::new(TestBackend::new(24, 2)).unwrap();
+    fn diff_colors_signs_and_changed_text_on_the_terminal_background() {
+        let mut terminal = Terminal::new(TestBackend::new(24, 3)).unwrap();
         terminal
             .draw(|frame| {
                 for (y, sign, color) in [(0, "-", Color::Red), (1, "+", Color::Green)] {
@@ -1068,20 +1132,24 @@ mod tests {
                         0,
                     );
                 }
+                draw_line(frame, Rect::new(0, 2, 24, 1), 13, "code", None, 0);
             })
             .unwrap();
         let buffer = terminal.backend().buffer();
-        for (y, color) in [(0, Color::Red), (1, Color::Green)] {
+        assert_eq!(buffer[(6, 0)].fg, Color::Red);
+        assert_eq!(buffer[(6, 1)].fg, Color::Green);
+        for (y, color) in [(0, Color::Red), (1, Color::Green), (2, Color::Reset)] {
             for x in 0..24 {
-                let cell = &buffer[(x, y)];
-                assert_eq!(cell.bg, Color::Reset);
-                assert_eq!(cell.fg, if x == 6 { color } else { Color::Reset });
+                assert_eq!(buffer[(x, y)].bg, Color::Reset);
+            }
+            for x in GUTTER..GUTTER + 4 {
+                assert_eq!(buffer[(x, y)].fg, color);
             }
         }
     }
 
     #[test]
-    fn added_files_use_terminal_colors_and_quiet_line_numbers() {
+    fn added_files_use_green_text_and_quiet_line_numbers() {
         let mut view = DiffView::default();
         view.update(Ok(report(&[("new", 1)])));
         view.handle(KeyCode::Enter);
@@ -1094,7 +1162,7 @@ mod tests {
         assert_eq!(buffer[(1, 2)].symbol(), "1");
         assert_eq!(buffer[(1, 2)].fg, Color::DarkGray);
         assert_eq!(buffer[(4, 2)].symbol(), "n");
-        assert_eq!(buffer[(4, 2)].fg, Color::Reset);
+        assert_eq!(buffer[(4, 2)].fg, Color::Green);
         for x in 0..50 {
             assert_eq!(buffer[(x, 2)].bg, Color::Reset);
         }

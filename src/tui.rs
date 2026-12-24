@@ -863,11 +863,7 @@ mod tests {
                 .trim_start()
                 .starts_with("○ idle · /work/project")
         );
-        assert!(
-            screen[11]
-                .trim_end()
-                .ends_with("(openai) gpt-5.5 · Reading session files…")
-        );
+        assert!(screen[11].trim_end().ends_with("(openai) gpt-5.5"));
         let compact = render(&mut chat, 28, 12);
         assert_eq!(compact[11].trim(), "○ idle · …/project gpt-5.5");
 
@@ -1102,7 +1098,7 @@ mod tests {
                 }
                 .into(),
             ],
-            skipped: 0,
+            in_repo: true,
         }));
         chat
     }
@@ -1115,7 +1111,7 @@ mod tests {
         chat.draft.insert("first\nsecond\nthird");
         let before = render(&mut chat, 120, 32);
         assert_eq!(chat.diff_area, Rect::new(1, 0, 118, 15));
-        assert!(before[0].contains("Session diff"));
+        assert!(before[0].contains("Git diff"));
         assert_eq!(before[15].trim(), "─".repeat(118));
         assert!(before[25].contains("latest reply"));
         assert!(before[27].contains("❯ first") && before[29].contains("third"));
@@ -1136,7 +1132,7 @@ mod tests {
         render(&mut chat, 179, 24);
         assert_eq!(chat.diff_area.width, 177);
         let wide = render(&mut chat, 180, 24);
-        assert!(wide[0].contains("reply") && wide[0].contains("Session diff"));
+        assert!(wide[0].contains("reply") && wide[0].contains("Git diff"));
         assert_eq!(chat.diff_area.right(), 179);
         assert_eq!(chat.diff_area.height, 20);
         for (w, h) in [(120, 17), (39, 24)] {
@@ -1146,7 +1142,7 @@ mod tests {
             chat.handle(key(KeyCode::Tab));
             let diff = render(&mut chat, w, h);
             assert_eq!(chat.diff_area, Rect::new(1, 0, w - 2, h - 1));
-            assert!(diff[0].contains("Session diff"));
+            assert!(diff[0].contains("Git diff"));
             chat.handle(key(KeyCode::Esc));
             assert_eq!(render(&mut chat, w, h), small);
         }
@@ -1246,30 +1242,81 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn outside_git_the_footer_and_tab_leave_chat_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("example"), "data").unwrap();
+        let mut stream = std::pin::pin!(crate::diff::watch(dir.path().to_owned()));
+        let mut chat = Chat::default();
+        let before = render(&mut chat, 120, 24);
+        refresh(&mut chat, &mut stream).await;
+        for code in [KeyCode::Tab, KeyCode::BackTab] {
+            chat.handle(key(code));
+            assert_eq!(render(&mut chat, 120, 24), before);
+            assert!(!chat.diff.focused && chat.diff_area.is_empty());
+        }
+        crate::diff::tests::init_repo(dir.path());
+        refresh(&mut chat, &mut stream).await;
+        assert!(render(&mut chat, 120, 24)[23].contains("Working tree clean"));
+    }
+
+    #[tokio::test]
+    async fn only_renames_with_edits_open_a_comparison() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join("old.rs"), "before\n").unwrap();
+        crate::diff::tests::init_repo(root);
+        crate::diff::tests::run_git(root, &["mv", "old.rs", "new.rs"]);
+        let mut stream = std::pin::pin!(crate::diff::watch(root.to_owned()));
+        let mut chat = Chat::default();
+        refresh(&mut chat, &mut stream).await;
+        chat.handle(key(KeyCode::Tab));
+        let list = render(&mut chat, 100, 24);
+        assert_eq!(list[1].trim(), "❯ R old.rs → new.rs");
+        assert!(!list.join("\n").contains("Enter view"));
+        for code in [KeyCode::Enter, KeyCode::Right] {
+            chat.handle(key(code));
+            assert_eq!(render(&mut chat, 100, 24), list);
+        }
+        std::fs::write(root.join("new.rs"), "after\n").unwrap();
+        refresh(&mut chat, &mut stream).await;
+        chat.handle(key(KeyCode::Right));
+        let expanded = render(&mut chat, 100, 24);
+        assert!(expanded[1].contains("R old.rs → new.rs"));
+        assert!(expanded[2].contains("HEAD") && expanded[2].contains("Current"));
+        assert!(expanded[3].contains("- before") && expanded[3].contains("+ after"));
+        chat.handle(key(KeyCode::Enter));
+        std::fs::write(root.join("new.rs"), "before\n").unwrap();
+        refresh(&mut chat, &mut stream).await;
+        assert_eq!(render(&mut chat, 100, 24), list);
+        chat.handle(key(KeyCode::Esc));
+        assert!(!chat.diff.focused);
+    }
+
+    #[tokio::test]
     async fn new_file_opens_the_diff_and_undo_returns_to_the_draft() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("new.rs");
+        crate::diff::tests::init_repo(dir.path());
         let mut stream = std::pin::pin!(crate::diff::watch(dir.path().to_owned()));
         let mut chat = Chat::default();
         chat.draft.insert("draft");
-        assert!(render(&mut chat, 120, 18)[17].contains("Reading session files"));
         refresh(&mut chat, &mut stream).await;
         for (w, h) in [(120, 18), (80, 24), (28, 12)] {
             let screen = render(&mut chat, w, h);
             let status = screen[h as usize - 1].trim();
             assert!(status.starts_with("○ idle · "));
             if w >= 80 {
-                assert!(status.ends_with("(openai) gpt-5.5 · No changes this session"));
+                assert!(status.ends_with("(openai) gpt-5.5 · Working tree clean"));
             } else {
                 assert!(status.ends_with("gpt-5.5"));
             }
-            assert!(!screen.iter().any(|line| line.contains("Session diff")));
+            assert!(!screen.iter().any(|line| line.contains("Git diff")));
             assert!(screen[h as usize - 3].contains("draft"));
             chat.handle(key(KeyCode::Tab));
             assert!(
                 render(&mut chat, w, h)
                     .iter()
-                    .any(|line| line.contains("Session diff"))
+                    .any(|line| line.contains("Git diff"))
             );
             chat.handle(key(KeyCode::Esc));
         }
@@ -1279,7 +1326,7 @@ mod tests {
         let screen = render(&mut chat, 120, 18).join("\n");
         assert!(screen.contains("  A new.rs") && !screen.contains("Empty file"));
         assert!(screen.contains("Tab files"));
-        assert!(!screen.contains("Session start") && !screen.contains("+0"));
+        assert!(!screen.contains("HEAD") && !screen.contains("+0"));
         chat.handle(key(KeyCode::Char('!')));
         assert_eq!(chat.draft.text, "draft!");
         chat.handle(key(KeyCode::Tab));
@@ -1299,7 +1346,7 @@ mod tests {
         refresh(&mut chat, &mut stream).await;
         assert!(!chat.diff.focused);
         let screen = render(&mut chat, 80, 24);
-        assert!(screen[23].contains("No changes this session"));
+        assert!(screen[23].contains("Working tree clean"));
         assert!(screen[21].contains("draft!"));
     }
 
@@ -1309,6 +1356,7 @@ mod tests {
         let path = dir.path().join("demo.rs");
         let old: String = (1..=60).map(|i| format!("code {i:02}\n")).collect();
         std::fs::write(&path, &old).unwrap();
+        crate::diff::tests::init_repo(dir.path());
         let mut stream = std::pin::pin!(crate::diff::watch(dir.path().to_owned()));
         let mut chat = Chat::default();
         refresh(&mut chat, &mut stream).await;
@@ -1364,6 +1412,7 @@ mod tests {
         let new = "added text that spans more than half the diff";
         std::fs::write(root.join("b"), "original\n").unwrap();
         std::fs::write(root.join("c"), format!("{old}\n")).unwrap();
+        crate::diff::tests::init_repo(dir.path());
         let mut stream = std::pin::pin!(crate::diff::watch(root.to_owned()));
         let mut chat = Chat::default();
         refresh(&mut chat, &mut stream).await;
@@ -1404,9 +1453,7 @@ mod tests {
         chat.handle(key(KeyCode::Enter));
         let screen = render(&mut chat, 80, 30);
         assert!(screen[header + 1].contains("❯ M b"));
-        assert!(
-            screen[header + 2].contains("Session start") && screen[header + 2].contains("Current")
-        );
+        assert!(screen[header + 2].contains("HEAD") && screen[header + 2].contains("Current"));
         assert!(
             screen[header + 3].contains("original") && screen[header + 3].contains("replacement")
         );
@@ -1428,14 +1475,15 @@ mod tests {
         chat.handle(key(KeyCode::Esc));
         let folded = render(&mut chat, 80, 30);
         assert!(folded[header + 3].contains("❯ U c"));
-        assert!(!folded.iter().any(|s| s.contains("Session start")));
+        assert!(!folded.iter().any(|s| s.contains("HEAD")));
     }
 
     #[tokio::test]
-    async fn session_diff_is_live_and_keeps_both_sides_in_sync() {
+    async fn git_diff_is_live_and_keeps_both_sides_in_sync() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("demo.rs");
         std::fs::write(&path, "before   old text that needs horizontal scrolling\n").unwrap();
+        crate::diff::tests::init_repo(dir.path());
         let mut stream = std::pin::pin!(crate::diff::watch(dir.path().to_owned()));
         let mut chat = Chat::default();
         chat.draft.insert("keep typing");
@@ -1457,7 +1505,7 @@ mod tests {
             assert!(
                 screen
                     .iter()
-                    .any(|s| s.contains("Session start") && s.contains("Current"))
+                    .any(|s| s.contains("HEAD") && s.contains("Current"))
             );
             assert!(
                 screen
