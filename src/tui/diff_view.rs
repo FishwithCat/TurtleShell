@@ -589,18 +589,14 @@ fn draw_title(frame: &mut Frame, mut area: Rect, file: &FileDiff, selected: bool
     let pointer = if selected { "❯" } else { " " };
     let arrow = if collapsed { "▸" } else { "▾" };
     let label = match file.status {
-        FileStatus::Added => " Added     ".green(),
-        FileStatus::Deleted => " Deleted   ".red(),
-        FileStatus::Modified => " Modified  ".into(),
+        FileStatus::Added => " A ".green(),
+        FileStatus::Deleted => " U ".red(),
+        FileStatus::Modified => " M ".yellow(),
     };
     let status = Line::from(vec![format!("{pointer}{arrow}").into(), label]);
     let path = file.path.to_string_lossy();
-    let path = plain_text(&path);
-    let path = Line::from(if selected {
-        path.bold().reversed()
-    } else {
-        path
-    });
+    let path = Line::from(plain_text(&path));
+    let path = if selected { path.bold() } else { path };
     let width = area.width.saturating_sub(status.width() as u16);
     frame.render_widget(status, area);
     let name = Rect {
@@ -642,7 +638,7 @@ fn draw_line(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ratatui::{Terminal, backend::TestBackend};
+    use ratatui::{Terminal, backend::TestBackend, style::Modifier};
 
     fn report(files: &[(&str, usize)]) -> Report {
         Report {
@@ -682,6 +678,36 @@ mod tests {
     }
 
     #[test]
+    fn file_titles_color_the_status_and_bold_the_selected_path() {
+        let mut files = report(&[("file", 0)]);
+        let file = Arc::get_mut(&mut files.files[0]).unwrap();
+        let mut terminal = Terminal::new(TestBackend::new(12, 2)).unwrap();
+        for (status, letter, color) in [
+            (FileStatus::Added, "A", Color::Green),
+            (FileStatus::Deleted, "U", Color::Red),
+            (FileStatus::Modified, "M", Color::Yellow),
+        ] {
+            file.status = status;
+            terminal
+                .draw(|frame| {
+                    draw_title(frame, Rect::new(0, 0, 12, 1), file, false, true);
+                    draw_title(frame, Rect::new(0, 1, 12, 1), file, true, true);
+                })
+                .unwrap();
+            let buffer = terminal.backend().buffer();
+            for y in 0..2 {
+                assert_eq!(buffer[(3, y)].symbol(), letter);
+                assert_eq!(buffer[(3, y)].fg, color);
+                let path = &buffer[(5, y)];
+                assert_eq!(path.symbol(), "f");
+                assert_eq!(path.bg, Color::Reset);
+                assert!(!path.modifier.contains(Modifier::REVERSED));
+                assert_eq!(path.modifier.contains(Modifier::BOLD), y == 1);
+            }
+        }
+    }
+
+    #[test]
     fn arrows_navigate_and_fold_only_the_selected_file() {
         let mut view = DiffView {
             focused: true,
@@ -710,7 +736,7 @@ mod tests {
         assert!(
             screen
                 .iter()
-                .any(|s| s.contains("❯▸ Added     b") && s.contains("+3"))
+                .any(|s| s.contains("❯▸ A b") && s.contains("+3"))
         );
         assert!(screen[0].contains("+6"));
         assert!(screen.last().unwrap().contains("2/3"));
@@ -731,15 +757,15 @@ mod tests {
         let mut view = DiffView::default();
         view.toggle_focus();
         view.update(Ok(report(&[("a", 88), ("b", 86)])));
-        assert!(render(&mut view, 10)[1].contains("❯▸ Added     a"));
+        assert!(render(&mut view, 10)[1].contains("❯▸ A a"));
         view.handle(KeyCode::Down);
-        assert!(render(&mut view, 10)[2].contains("❯▸ Added     b"));
+        assert!(render(&mut view, 10)[2].contains("❯▸ A b"));
         view.handle(KeyCode::Enter);
-        assert!(render(&mut view, 10)[1].contains("❯▾ Added     b"));
+        assert!(render(&mut view, 10)[1].contains("❯▾ A b"));
         view.toggle_focus();
         view.toggle_focus();
         view.handle(KeyCode::Up);
-        assert!(render(&mut view, 10)[1].contains("❯▸ Added     a"));
+        assert!(render(&mut view, 10)[1].contains("❯▸ A a"));
     }
 
     #[test]
@@ -752,7 +778,7 @@ mod tests {
         let list = render(&mut view, 8);
         view.handle(KeyCode::Enter);
         let screen = render(&mut view, 8);
-        assert!(screen[1].contains("❯▾ Added     b"));
+        assert!(screen[1].contains("❯▾ A b"));
         assert!(screen.last().unwrap().contains("Enter back"));
         view.handle(KeyCode::Up);
         assert!(render(&mut view, 8)[2].contains("1  b code"));
@@ -793,8 +819,8 @@ mod tests {
             view.handle(KeyCode::Down);
         }
         let list = render(&mut view, 5);
-        assert!(list[1].contains("▸ Added     b"));
-        assert!(list[3].contains("❯▸ Added     d"));
+        assert!(list[1].contains("▸ A b"));
+        assert!(list[3].contains("❯▸ A d"));
         view.handle(KeyCode::Enter);
         view.handle(KeyCode::End);
         assert!(render(&mut view, 5)[3].contains("20  d code"));
@@ -818,34 +844,26 @@ mod tests {
         view.update(Ok(report(&[("b", 30), ("c", 15), ("d", 2)])));
         render(&mut view, 10);
         view.handle(KeyCode::Down);
-        assert!(render(&mut view, 10)[2].contains("❯▸ Added     c"));
+        assert!(render(&mut view, 10)[2].contains("❯▸ A c"));
         view.handle(KeyCode::Enter);
         view.handle(KeyCode::Down);
         view.update(Ok(report(&[("a", 1), ("b", 3), ("c", 18), ("d", 2)])));
         let screen = render(&mut view, 10);
-        assert!(screen[1].contains("❯▾ Added     c"));
+        assert!(screen[1].contains("❯▾ A c"));
         assert!(screen[2].contains("2  c code"));
         view.handle(KeyCode::Esc);
         let list = render(&mut view, 10);
-        assert!(list.iter().any(|s| s.contains("▸ Added     a")));
+        assert!(list.iter().any(|s| s.contains("▸ A a")));
         assert!(!list.iter().any(|s| s.contains("code")));
         view.update(Ok(report(&[("b", 30), ("c", 20), ("d", 2)])));
         let screen = render(&mut view, 14);
-        assert!(screen.iter().any(|s| s.contains("❯▸ Added     c")));
+        assert!(screen.iter().any(|s| s.contains("❯▸ A c")));
         assert!(!screen.iter().any(|s| s.contains("c code")));
-        assert!(
-            render(&mut view, 7)
-                .iter()
-                .any(|s| s.contains("❯▸ Added     c"))
-        );
+        assert!(render(&mut view, 7).iter().any(|s| s.contains("❯▸ A c")));
         view.handle(KeyCode::Enter);
         view.update(Ok(report(&[("b", 30), ("d", 2)])));
         assert!(!view.in_content());
-        assert!(
-            render(&mut view, 7)
-                .iter()
-                .any(|s| s.contains("❯▸ Added     d"))
-        );
+        assert!(render(&mut view, 7).iter().any(|s| s.contains("❯▸ A d")));
         assert!(view.expanded.is_empty());
         view.update(Ok(report(&[])));
         for key in [

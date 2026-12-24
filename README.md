@@ -36,9 +36,9 @@ At 180 columns or wider, the diff sits to the right of chat. On smaller terminal
 
 TurtleShell checks the current directory about once a second and uses [similar](https://github.com/mitsuhiko/similar) to compare files with their contents at startup. The comparison spans all turns and excludes edits already present at startup.
 
-- **Added** files use the terminal’s default colors and wrap long lines to fit the pane. Line numbers appear once per source line. A new empty file shows `Empty file` until you save content.
-- **Deleted** files use the full diff width and mark each removed line with a red `-`.
-- **Modified** files show the original lines under **Session start** and the latest lines under **Current**. Green `+` marks additions and red `-` marks removals.
+- **Added** files (green `A`) use the terminal’s default colors and wrap long lines to fit the pane. Line numbers appear once per source line. A new empty file shows `Empty file` until you save content.
+- **Deleted** files (red `U`) use the full diff width and mark each removed line with a red `-`.
+- **Modified** files (yellow `M`) show the original lines under **Session start** and the latest lines under **Current**. Green `+` marks additions and red `-` marks removals.
 
 The diff opens as a list of changed files. Each file starts collapsed (`▸`) and shows its status and line counts. Source text uses the terminal’s foreground and background colors.
 

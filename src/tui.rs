@@ -1276,7 +1276,7 @@ mod tests {
         std::fs::write(&path, "").unwrap();
         refresh(&mut chat, &mut stream).await;
         let screen = render(&mut chat, 120, 18).join("\n");
-        assert!(screen.contains("▸ Added     new.rs") && !screen.contains("Empty file"));
+        assert!(screen.contains("▸ A new.rs") && !screen.contains("Empty file"));
         assert!(screen.contains("Tab files"));
         assert!(!screen.contains("Session start") && !screen.contains("+0"));
         chat.handle(key(KeyCode::Char('!')));
@@ -1327,9 +1327,9 @@ mod tests {
         let header = usize::from(chat.diff_area.y);
         let keys = usize::from(chat.diff_area.bottom()) - 1;
         assert!(list[header].contains("+2") && list[header].contains("-2"));
-        assert!(list[header + 1].contains("▸ Added     a"));
-        assert!(list[header + 2].contains("▸ Modified  b"));
-        assert!(list[header + 3].contains("▸ Deleted   c"));
+        assert!(list[header + 1].contains("▸ A a"));
+        assert!(list[header + 2].contains("▸ M b"));
+        assert!(list[header + 3].contains("▸ U c"));
         assert!(
             list[header + 4..keys]
                 .iter()
@@ -1349,7 +1349,7 @@ mod tests {
         let selected = render(&mut chat, 80, 30);
         chat.handle(key(KeyCode::Enter));
         let screen = render(&mut chat, 80, 30);
-        assert!(screen[header + 1].contains("▾ Modified  b"));
+        assert!(screen[header + 1].contains("▾ M b"));
         assert!(
             screen[header + 2].contains("Session start") && screen[header + 2].contains("Current")
         );
@@ -1373,7 +1373,7 @@ mod tests {
         assert!(deleted[header + 2].contains(old) && !deleted[header + 2].contains('│'));
         chat.handle(key(KeyCode::Esc));
         let folded = render(&mut chat, 80, 30);
-        assert!(folded[header + 3].contains("❯▸ Deleted   c"));
+        assert!(folded[header + 3].contains("❯▸ U c"));
         assert!(!folded.iter().any(|s| s.contains("Session start")));
     }
 
@@ -1415,9 +1415,9 @@ mod tests {
         assert_eq!(chat.handle(key(KeyCode::Left)), Action::None);
         let folded = render(&mut chat, 80, 24);
         assert!(
-            folded.iter().any(|s| s.contains("❯▸ Modified  demo.rs")
-                && s.contains("+26")
-                && s.contains("-1"))
+            folded
+                .iter()
+                .any(|s| s.contains("❯▸ M demo.rs") && s.contains("+26") && s.contains("-1"))
         );
         assert!(
             !folded
@@ -1436,7 +1436,7 @@ mod tests {
         chat.handle(key(KeyCode::Left));
         chat.handle(key(KeyCode::End));
         let screen = render(&mut chat, 80, 24);
-        assert!(screen.iter().any(|s| s.contains("Modified  demo.rs")));
+        assert!(screen.iter().any(|s| s.contains("M demo.rs")));
         assert!(screen.iter().any(|s| s.contains("26 + last")));
         chat.handle(key(KeyCode::Home));
         assert!(
