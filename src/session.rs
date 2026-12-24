@@ -16,11 +16,16 @@ pub enum Update {
     Finished(Result<String>),
 }
 
+pub struct SessionInfo {
+    pub model: String,
+    pub provider: Option<String>,
+    pub cwd: PathBuf,
+}
+
 pub struct Session {
     client: Client,
     thread_id: String,
-    pub cwd: PathBuf,
-    pub description: String,
+    pub info: SessionInfo,
     answer: Option<String>,
     patches: HashMap<(String, String), Vec<FileUpdateChange>>,
 }
@@ -36,20 +41,17 @@ impl Session {
         let session = client.call("thread/start", params).await?;
         let thread_id = field(&session["thread"], "id")?.to_owned();
         let model = field(&session, "model")?;
-        let profile = session["activePermissionProfile"]["id"].as_str().unwrap_or(
-            match session["sandbox"]["type"].as_str() {
-                Some("readOnly") => "read-only",
-                Some("workspaceWrite") => "workspace-write",
-                Some("dangerFullAccess") => "full access",
-                Some("externalSandbox") => "external sandbox",
-                _ => "unknown permissions",
-            },
-        );
         Ok(Self {
             client,
             thread_id,
-            cwd: session["cwd"].as_str().map(PathBuf::from).unwrap_or(cwd),
-            description: format!("{model} · {profile}"),
+            info: SessionInfo {
+                cwd: session["cwd"].as_str().map(PathBuf::from).unwrap_or(cwd),
+                model: model.into(),
+                provider: session["modelProvider"]
+                    .as_str()
+                    .or_else(|| session["thread"]["modelProvider"].as_str())
+                    .map(str::to_owned),
+            },
             answer: None,
             patches: HashMap::new(),
         })

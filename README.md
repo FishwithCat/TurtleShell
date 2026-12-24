@@ -26,7 +26,7 @@ Your messages start with a cyan `❯`. The agent’s replies stream beside a gre
 
 ## Session diff
 
-Chat fills the terminal while there are no changes. The footer shows `No changes this session` after the initial scan. Press Tab to inspect the diff at any time.
+Chat fills the terminal while there are no changes. After the initial scan, the footer shows `No changes this session` when space allows. Press Tab to inspect the diff at any time.
 
 Edits made by Codex or in your editor open the diff alongside chat without interrupting your draft. On narrower screens the diff sits below chat. On very small screens, press Tab to switch views. Undo the last change to return to full-screen chat.
 
@@ -36,6 +36,8 @@ TurtleShell checks the current directory about once a second and uses [similar](
 - **Modified** files show the original lines under **Session start** and the latest lines under **Current**. Green `+` marks additions and red `-` marks removals.
 
 Changed files stack vertically. Each header shows the file status and line counts. The cyan `❯` marks the selected file. Files start expanded (`▾`). Collapsed files (`▸`) keep their headers and still count toward session totals.
+
+Use the mouse wheel or trackpad to scroll the pane under the pointer without changing keyboard focus. If your terminal handles scrolling itself, use the arrow keys or Page Up and Page Down.
 
 | Key | Action |
 | --- | --- |
@@ -47,7 +49,8 @@ Changed files stack vertically. Each header shows the file status and line count
 | Left / Right, Home / End | Move the cursor in chat |
 | Ctrl+U | Clear the draft |
 | Page Up / Page Down | Scroll the focused view |
-| Up / Down, Left / Right | Scroll the diff vertically or horizontally |
+| Up / Down | Scroll the focused view one line at a time |
+| Left / Right in the diff | Scroll horizontally |
 | Home / End in the diff | Return to the top left or jump to the bottom |
 | Esc | Return to chat from the diff, cancel an active reply in chat, or exit an idle chat |
 | Ctrl+C | Exit at any time |
@@ -67,7 +70,7 @@ Use `-m <MODEL>` to override the default model for one run. A prompt argument ta
 
 ## Tools and permissions
 
-TurtleShell uses the tools offered by the local Codex CLI for your model, account, and configuration. These can include shell commands, patches, web search, image tools, skills, plugins, apps, MCP servers, and subagents. Codex applies its project trust, hooks, sandbox, and approval policies. The chat header shows the model and permission profile when space allows.
+TurtleShell uses the tools offered by the local Codex CLI for your model, account, and configuration. These can include shell commands, patches, web search, image tools, skills, plugins, apps, MCP servers, and subagents. Codex applies its project trust, hooks, sandbox, and approval policies. The single-line footer shows the status and working directory on the left and the model name on the right. Your home directory appears as `~`. Long paths shorten from the left, and the provider appears when space allows.
 
 **Commands and edits can change files without a prompt when the active policy allows them.** Work in a trusted directory. Your model provider can receive file contents and tool output.
 

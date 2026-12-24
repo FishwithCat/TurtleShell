@@ -385,19 +385,12 @@ fn draw_title(frame: &mut Frame, mut area: Rect, file: &FileDiff, selected: bool
     let path = Line::from(plain_text(&path).bold());
     let width = area.width.saturating_sub(status.width() as u16);
     frame.render_widget(status, area);
-    let mut name = Rect {
+    let name = Rect {
         x: area.right() - width,
         width,
         ..area
     };
-    if path.width() > width as usize && width > 0 {
-        frame.render_widget("…", name);
-        name.x += 1;
-        name.width -= 1;
-        frame.render_widget(path.right_aligned(), name);
-    } else {
-        frame.render_widget(path, name);
-    }
+    super::draw_path(frame, name, path);
 }
 
 fn draw_line(
