@@ -15,10 +15,12 @@ use codex_core_api::{
     resolve_installation_id,
 };
 
+mod tui;
+
 #[derive(Parser)]
 #[command(
     version,
-    about = "Run a single read-only task with Codex Core in the current directory"
+    about = "Chat with a read-only Codex agent in the current directory"
 )]
 struct Args {
     #[arg(
@@ -30,7 +32,7 @@ struct Args {
 
     #[arg(
         trailing_var_arg = true,
-        help = "Task prompt. If omitted, read from standard input"
+        help = "Run one prompt and exit. Omit to open chat or read a piped prompt"
     )]
     prompt: Vec<String>,
 }
@@ -53,11 +55,15 @@ fn read_prompt(words: &[String], mut stdin: impl Read) -> Result<String> {
 async fn run(paths: Arg0DispatchPaths) -> Result<()> {
     let args = Args::parse();
     let stdin = io::stdin();
-    ensure!(
-        !args.prompt.is_empty() || !stdin.is_terminal(),
-        "Provide a prompt or pipe one into standard input. Use --help for usage details."
-    );
-    let prompt = read_prompt(&args.prompt, stdin)?;
+    let prompt = if args.prompt.is_empty() && stdin.is_terminal() {
+        ensure!(
+            io::stdout().is_terminal(),
+            "Chat requires a terminal. Provide a prompt or pipe one into standard input."
+        );
+        None
+    } else {
+        Some(read_prompt(&args.prompt, stdin)?)
+    };
 
     let mut config = ConfigBuilder::default()
         .harness_overrides(ConfigOverrides {
@@ -99,12 +105,19 @@ async fn run(paths: Arg0DispatchPaths) -> Result<()> {
         .await
         .context("Failed to start the Codex session")?;
 
-    let answer = run_turn(&session.thread, prompt).await;
+    let result = match prompt {
+        Some(prompt) => run_turn(&session.thread, prompt).await.map(Some),
+        None => tui::run(&session.thread, &session.session_configured.model)
+            .await
+            .map(|()| None),
+    };
     let shutdown = session.thread.shutdown_and_wait().await;
     let _ = manager.remove_thread(&session.thread_id).await;
-    let answer = answer?;
+    let answer = result?;
     shutdown.context("Failed to close the Codex session")?;
-    writeln!(io::stdout().lock(), "{answer}")?;
+    if let Some(answer) = answer {
+        writeln!(io::stdout().lock(), "{answer}")?;
+    }
     Ok(())
 }
 
@@ -145,39 +158,76 @@ async fn create_manager(config: &Config) -> Result<ThreadManager> {
     ))
 }
 
-async fn run_turn(thread: &CodexThread, prompt: String) -> Result<String> {
+async fn start_turn(thread: &CodexThread, prompt: String) -> Result<String> {
     let input = UserInput::Text {
         text: prompt,
         text_elements: vec![],
     };
     let request = TurnInputRequest::user_input(vec![input]);
-    if let StartIfIdleSubmission::NotSubmitted { reason } =
-        thread.start_turn_if_idle(request).await?
-    {
-        bail!("Failed to submit the task: {reason:?}");
+    match thread.start_turn_if_idle(request).await? {
+        StartIfIdleSubmission::Started { turn_id, .. } => Ok(turn_id),
+        StartIfIdleSubmission::NotSubmitted { reason } => {
+            bail!("Failed to submit the task: {reason:?}")
+        }
     }
+}
 
+enum Update {
+    Delta { item_id: String, text: String },
+    Status(String),
+    Finished(Result<String>),
+}
+
+async fn next_update(thread: &CodexThread, turn_id: Option<&str>) -> Result<Update> {
     loop {
-        match thread.next_event().await?.msg {
-            EventMsg::TurnComplete(turn) => {
-                if let Some(error) = turn.error {
-                    bail!(error.message);
-                }
-                return turn
-                    .last_agent_message
-                    .context("The model returned no text.");
+        let event = thread.next_event().await?;
+        match event.msg {
+            EventMsg::ShutdownComplete => bail!("The Codex session closed."),
+            // A failed turn may still emit a completion after its error.
+            _ if Some(event.id.as_str()) != turn_id => continue,
+            EventMsg::AgentMessageContentDelta(delta) => {
+                return Ok(Update::Delta {
+                    item_id: delta.item_id,
+                    text: delta.delta,
+                });
             }
-            EventMsg::Error(error) => bail!(error.message),
-            EventMsg::TurnAborted(_) | EventMsg::ShutdownComplete => bail!("The task was aborted."),
+            EventMsg::StreamError(error) => return Ok(Update::Status(error.message)),
+            EventMsg::TurnComplete(turn) => {
+                let result = match turn.error {
+                    Some(error) => Err(anyhow::Error::msg(error.message)),
+                    None => turn
+                        .last_agent_message
+                        .context("The model returned no text."),
+                };
+                return Ok(Update::Finished(result));
+            }
+            EventMsg::Error(error) => {
+                return Ok(Update::Finished(Err(anyhow::Error::msg(error.message))));
+            }
+            EventMsg::TurnAborted(turn) => {
+                let message = turn
+                    .error
+                    .map_or_else(|| "The task was aborted.".into(), |e| e.message);
+                return Ok(Update::Finished(Err(anyhow::Error::msg(message))));
+            }
             EventMsg::ExecApprovalRequest(_)
             | EventMsg::ApplyPatchApprovalRequest(_)
             | EventMsg::RequestPermissions(_)
             | EventMsg::RequestUserInput(_)
             | EventMsg::ElicitationRequest(_)
             | EventMsg::DynamicToolCallRequest(_) => bail!(
-                "Single-turn mode does not support interactive requests or additional permissions."
+                "TurtleShell does not support interactive tool requests or additional permissions."
             ),
             _ => {}
+        }
+    }
+}
+
+async fn run_turn(thread: &CodexThread, prompt: String) -> Result<String> {
+    let turn_id = start_turn(thread, prompt).await?;
+    loop {
+        if let Update::Finished(result) = next_update(thread, Some(&turn_id)).await? {
+            return result;
         }
     }
 }
