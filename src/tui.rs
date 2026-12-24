@@ -3,7 +3,7 @@ use std::mem;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use codex_core_api::{CodexThread, Op};
+use codex_core_api::{CodexThread, Op, SessionConfiguredEvent};
 use crossterm::event::{
     DisableBracketedPaste, EnableBracketedPaste, Event, EventStream, KeyCode, KeyEventKind,
     KeyModifiers,
@@ -24,11 +24,11 @@ use crate::{Update, next_update, start_turn};
 mod diff_view;
 use diff_view::DiffView;
 
-pub async fn run(thread: &CodexThread, model: &str) -> Result<()> {
+pub async fn run(thread: &CodexThread, session: &SessionConfiguredEvent) -> Result<()> {
     let result = async {
         let mut terminal = ratatui::try_init()?;
         execute!(stdout(), EnableBracketedPaste)?;
-        chat_loop(&mut terminal, thread, model).await
+        chat_loop(&mut terminal, thread, session).await
     }
     .await;
     let paste = execute!(stdout(), DisableBracketedPaste);
@@ -42,15 +42,15 @@ pub async fn run(thread: &CodexThread, model: &str) -> Result<()> {
 async fn chat_loop(
     terminal: &mut DefaultTerminal,
     thread: &CodexThread,
-    model: &str,
+    session: &SessionConfiguredEvent,
 ) -> Result<()> {
     let mut events = EventStream::new();
     let mut chat = Chat::default();
-    let mut changes = std::pin::pin!(crate::diff::watch(std::env::current_dir()?));
+    let mut changes = std::pin::pin!(crate::diff::watch(session.cwd.to_path_buf()));
     let mut animation = tokio::time::interval(Duration::from_millis(350));
     animation.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
-        terminal.draw(|frame| chat.draw(frame, model))?;
+        terminal.draw(|frame| chat.draw(frame, &session.model))?;
         tokio::select! {
             event = events.next() => match chat.handle(event.context("Terminal input closed")??) {
                 Action::Quit => return Ok(()),

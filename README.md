@@ -8,10 +8,17 @@ Build with Rust 1.99.1 and Cargo. The first build downloads dependencies from Gi
 
 TurtleShell uses your local Codex configuration and credentials. If you haven't signed in, run `codex login` or set the `CODEX_API_KEY` environment variable. TurtleShell runs Codex Core directly and does not launch the Codex CLI.
 
-Run TurtleShell in a terminal to start a chat.
+Install `tsh` from the TurtleShell repository. Make sure Cargo’s binary directory (usually `~/.cargo/bin`) is on your `PATH`.
 
 ```sh
-cargo run --locked
+cargo install --path . --locked
+```
+
+Start a chat from the directory you want to work in. Both the agent and the session diff use the directory where you launch `tsh`, even inside a project subdirectory.
+
+```sh
+cd /path/to/project
+tsh
 ```
 
 Your messages start with a cyan `❯`. The agent’s replies stream beside a green `●`. You can draft a follow-up while the agent works and send it once the turn ends. The agent keeps the conversation in memory until you exit.
@@ -51,11 +58,11 @@ The snapshot stays in memory and includes untracked files. TurtleShell respects 
 Pass a prompt as an argument or pipe it into standard input to print the final answer and exit.
 
 ```sh
-cargo run --locked -- "Read Cargo.toml and explain what each dependency does."
-printf 'Explain ownership in Rust.\n' | cargo run --locked --quiet
+tsh "Read Cargo.toml and explain what each dependency does."
+printf 'Explain ownership in Rust.\n' | tsh
 ```
 
-After building, you can run `target/debug/turtleshell` directly. Use `-m <MODEL>` to override the default model for one run. If you pass a prompt as an argument, TurtleShell ignores standard input.
+Use `-m <MODEL>` to override the default model for one run. If you pass a prompt as an argument, TurtleShell ignores standard input.
 
 ## Permissions and session behavior
 
@@ -64,5 +71,7 @@ After building, you can run `target/debug/turtleshell` directly. Use `-m <MODEL>
 - Chat ignores blank messages and displays model errors in the conversation. Single-prompt mode reports blank input and model errors on standard error and exits with a nonzero status. Both modes stop if a tool requires user interaction.
 
 ## Development
+
+Run `cargo run --locked` from the repository to start a chat without installing. After `cargo build --locked`, you can also run `target/debug/tsh` directly.
 
 The entry point and Codex turn handling are in [src/main.rs](src/main.rs). The chat screen and keyboard controls are in [src/tui.rs](src/tui.rs). [src/diff.rs](src/diff.rs) tracks session changes and [src/tui/diff_view.rs](src/tui/diff_view.rs) renders them. Run `cargo test --locked` to test both modes. When upgrading Codex Core, review the upstream patches in `Cargo.toml` and update `Cargo.lock`.

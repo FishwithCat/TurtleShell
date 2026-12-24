@@ -20,6 +20,7 @@ mod tui;
 
 #[derive(Parser)]
 #[command(
+    name = "tsh",
     version,
     about = "Chat with a read-only Codex agent in the current directory"
 )]
@@ -55,6 +56,7 @@ fn read_prompt(words: &[String], mut stdin: impl Read) -> Result<String> {
 
 async fn run(paths: Arg0DispatchPaths) -> Result<()> {
     let args = Args::parse();
+    let cwd = std::env::current_dir().context("Failed to determine the working directory")?;
     let stdin = io::stdin();
     let prompt = if args.prompt.is_empty() && stdin.is_terminal() {
         ensure!(
@@ -68,6 +70,7 @@ async fn run(paths: Arg0DispatchPaths) -> Result<()> {
 
     let mut config = ConfigBuilder::default()
         .harness_overrides(ConfigOverrides {
+            cwd: Some(cwd),
             model: args.model,
             permission_profile: Some(PermissionProfile::read_only()),
             approval_policy: Some(AskForApproval::Never),
@@ -108,7 +111,7 @@ async fn run(paths: Arg0DispatchPaths) -> Result<()> {
 
     let result = match prompt {
         Some(prompt) => run_turn(&session.thread, prompt).await.map(Some),
-        None => tui::run(&session.thread, &session.session_configured.model)
+        None => tui::run(&session.thread, &session.session_configured)
             .await
             .map(|()| None),
     };
@@ -239,7 +242,7 @@ mod tests {
 
     #[test]
     fn arguments_take_priority_over_stdin() {
-        let args = Args::parse_from(["turtleshell", "-m", "demo", "Explain", "Cargo.toml"]);
+        let args = Args::parse_from(["tsh", "-m", "demo", "Explain", "Cargo.toml"]);
         assert_eq!(args.model.as_deref(), Some("demo"));
         assert_eq!(
             read_prompt(&args.prompt, &b"ignored"[..]).unwrap(),

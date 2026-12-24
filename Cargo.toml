@@ -5,6 +5,10 @@ edition = "2024"
 license = "MIT"
 publish = false
 
+[[bin]]
+name = "tsh"
+path = "src/main.rs"
+
 [dependencies]
 anyhow = "1"
 blake3 = "1"
