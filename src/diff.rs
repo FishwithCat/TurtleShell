@@ -70,9 +70,16 @@ struct Session {
     changes: BTreeMap<PathBuf, Arc<FileDiff>>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FileStatus {
+    Added,
+    Deleted,
+    Modified,
+}
+
 pub struct FileDiff {
     pub path: PathBuf,
-    pub status: &'static str,
+    pub status: FileStatus,
     pub rows: Vec<Row>,
     pub removed: usize,
     pub added: usize,
@@ -93,11 +100,11 @@ impl FileDiff {
         let mut file = Self {
             path: path.to_owned(),
             status: if before.is_none() {
-                "Added"
+                FileStatus::Added
             } else if after.is_none() {
-                "Deleted"
+                FileStatus::Deleted
             } else {
-                "Modified"
+                FileStatus::Modified
             },
             rows: Vec::new(),
             removed: 0,
@@ -291,7 +298,11 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(
             files,
-            [(".new", "Added"), ("draft", "Modified"), ("old", "Deleted")]
+            [
+                (".new", FileStatus::Added),
+                ("draft", FileStatus::Modified),
+                ("old", FileStatus::Deleted)
+            ]
         );
         assert!(matches!(
             report.files[0].rows[..],

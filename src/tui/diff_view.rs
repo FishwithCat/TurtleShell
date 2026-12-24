@@ -6,15 +6,23 @@ use crossterm::event::KeyCode;
 use ratatui::{
     Frame,
     layout::{Constraint, Layout, Rect},
-    style::{Color, Stylize},
+    style::{Color, Style, Stylize},
     text::Line,
-    widgets::{Block, Borders, Clear, Paragraph},
+    widgets::{Paragraph, Wrap},
 };
 
 use super::plain_text;
-use crate::diff::{FileDiff, Report, Row};
+use crate::diff::{FileDiff, FileStatus, Report, Row};
 
 const GUTTER: u16 = 8;
+
+#[derive(Default)]
+enum Scan {
+    #[default]
+    Reading,
+    Ready,
+    Failed(String),
+}
 
 #[derive(Default)]
 pub(super) struct DiffView {
@@ -23,13 +31,14 @@ pub(super) struct DiffView {
     collapsed: BTreeSet<PathBuf>,
     starts: Vec<usize>,
     selected: usize,
-    message: Option<String>,
+    scan: Scan,
     scroll: usize,
     bottom: usize,
     page: usize,
     horizontal: u16,
     skipped: usize,
-    widest: u16,
+    widest_single: u16,
+    widest_split: u16,
     rows: usize,
     max_pan: u16,
     removed: usize,
@@ -37,6 +46,27 @@ pub(super) struct DiffView {
 }
 
 impl DiffView {
+    pub fn is_empty(&self) -> bool {
+        self.files.is_empty()
+    }
+
+    pub fn empty_status(&self, available: usize) -> String {
+        let (status, compact) = match &self.scan {
+            Scan::Reading => ("Reading session files…".into(), "Reading…"),
+            Scan::Ready if self.skipped > 0 => (
+                format!("No changes this session · {} skipped", self.skipped),
+                "Files skipped",
+            ),
+            Scan::Ready => ("No changes this session".into(), "No changes"),
+            Scan::Failed(error) => (format!("Diff unavailable · {error}"), "Diff unavailable"),
+        };
+        if plain_text(&status).width() <= available {
+            status
+        } else {
+            compact.into()
+        }
+    }
+
     pub fn update(&mut self, result: anyhow::Result<Report>) {
         match result {
             Ok(Report { files, skipped }) => {
@@ -57,7 +87,11 @@ impl DiffView {
                 self.collapsed
                     .retain(|path| files.binary_search_by(|f| f.path.cmp(path)).is_ok());
                 self.skipped = skipped;
-                self.message = Some("No changes since chat opened".into());
+                self.scan = Scan::Ready;
+                if files.is_empty() && !self.files.is_empty() {
+                    self.focused = false;
+                    self.horizontal = 0;
+                }
                 self.removed = files.iter().map(|file| file.removed).sum();
                 self.added = files.iter().map(|file| file.added).sum();
                 self.files = files;
@@ -70,9 +104,9 @@ impl DiffView {
             Err(error) => {
                 *self = Self {
                     focused: self.focused,
+                    scan: Scan::Failed(error.to_string()),
                     ..Self::default()
                 };
-                self.message = Some(format!("Diff unavailable · {error}"));
             }
         }
     }
@@ -80,13 +114,19 @@ impl DiffView {
     fn reflow(&mut self) {
         self.starts.clear();
         self.rows = 0;
-        self.widest = 0;
+        self.widest_single = 0;
+        self.widest_split = 0;
         for file in &self.files {
             self.starts.push(self.rows);
             self.rows += 1;
             if !self.collapsed.contains(&file.path) {
                 self.rows += file.rows.len();
-                self.widest = self.widest.max(file.width);
+                if split_columns(file) {
+                    self.rows += 1; // Session start / Current labels
+                    self.widest_split = self.widest_split.max(file.width);
+                } else {
+                    self.widest_single = self.widest_single.max(file.width);
+                }
             }
         }
     }
@@ -164,27 +204,18 @@ impl DiffView {
         } else {
             Color::DarkGray
         };
-        frame.render_widget(Block::new().borders(Borders::LEFT).fg(color), rule);
-        frame.render_widget(" Session start".fg(color).bold(), left.intersection(header));
-        frame.render_widget(" Current".fg(color).bold(), right.intersection(header));
-        if left.width >= 22 {
-            frame.render_widget(
-                Line::from(format!("-{} ", self.removed))
-                    .right_aligned()
-                    .red(),
-                left.intersection(header),
-            );
-            frame.render_widget(
-                Line::from(format!("+{} ", self.added))
-                    .right_aligned()
-                    .green(),
-                right.intersection(header),
-            );
+        frame.render_widget(" Session diff".fg(color).bold(), header);
+        let totals = counts(self.added, self.removed);
+        if header.width as usize >= totals.width() + 14 {
+            frame.render_widget(totals, header);
         }
 
+        let single_width = area.width.saturating_sub(GUTTER);
+        let split_width = left.width.min(right.width).saturating_sub(GUTTER);
         self.max_pan = self
-            .widest
-            .saturating_sub(left.width.min(right.width).saturating_sub(GUTTER));
+            .widest_single
+            .saturating_sub(single_width)
+            .max(self.widest_split.saturating_sub(split_width));
         self.horizontal = self.horizontal.min(self.max_pan);
         self.page = usize::from(body.height.saturating_sub(2).max(1));
         self.bottom = self.rows.saturating_sub(body.height.into());
@@ -194,13 +225,17 @@ impl DiffView {
         {
             self.scroll = start.min(self.bottom);
         }
-        let mut lines = body.rows();
-        if self.files.is_empty() {
-            let message = self.message.as_deref().unwrap_or("Reading session files…");
-            let line = lines.next().unwrap();
-            frame.render_widget(Clear, line);
-            frame.render_widget(format!(" {message}").dark_gray(), line);
+        if self.is_empty() {
+            let message = self.empty_status(usize::MAX);
+            let message = Paragraph::new(plain_text(&message))
+                .centered()
+                .dark_gray()
+                .wrap(Wrap { trim: false });
+            let height = message.line_count(body.width).min(body.height as usize) as u16;
+            let y = body.y + (body.height - height) / 2;
+            frame.render_widget(message, Rect::new(body.x, y, body.width, height));
         }
+        let mut lines = body.rows();
         for (index, file) in self.files.iter().enumerate().skip(self.top_file()) {
             let Some(title) = lines.next() else { break };
             // Keep the filename visible when the viewport starts inside a hunk.
@@ -210,10 +245,23 @@ impl DiffView {
                 continue;
             }
             let skip = self.scroll.saturating_sub(self.starts[index]);
+            if skip > file.rows.len() {
+                // Only the pinned filename remains as the column labels scroll away.
+                continue;
+            }
+            let split = split_columns(file);
+            if split {
+                let Some(labels) = lines.next() else { break };
+                frame.render_widget(" Session start".fg(color), left.intersection(labels));
+                frame.render_widget("│".fg(color), rule.intersection(labels));
+                frame.render_widget(" Current".fg(color), right.intersection(labels));
+            }
+            // A wide modified file should not pan a shorter single-column file out of view.
+            let width = if split { split_width } else { single_width };
+            let offset = self.horizontal.min(file.width.saturating_sub(width));
             for (row, line) in file.rows[skip..].iter().zip(&mut lines) {
                 match row {
                     Row::Note(note) => {
-                        frame.render_widget(Clear, line);
                         frame.render_widget(format!("   {note}").dark_gray(), line);
                     }
                     Row::Lines {
@@ -221,6 +269,9 @@ impl DiffView {
                         after,
                         changed,
                     } => {
+                        if split {
+                            frame.render_widget("│".fg(color), rule.intersection(line));
+                        }
                         for (column, value, sign, color) in [
                             (left, before, "-", Color::Red),
                             (right, after, "+", Color::Green),
@@ -229,11 +280,15 @@ impl DiffView {
                                 let marker = changed.then_some((sign, color));
                                 draw_line(
                                     frame,
-                                    column.intersection(line),
+                                    if split {
+                                        column.intersection(line)
+                                    } else {
+                                        line
+                                    },
                                     *number,
                                     text,
                                     marker,
-                                    self.horizontal,
+                                    offset,
                                 );
                             }
                         }
@@ -246,7 +301,6 @@ impl DiffView {
     }
 
     fn draw_footer(&self, frame: &mut Frame, keys: Rect, color: Color) {
-        frame.render_widget(Clear, keys);
         let n = self.files.len();
         let mut summary = if self.focused && n > 0 {
             format!("{}/{n}", self.selected + 1)
@@ -255,7 +309,7 @@ impl DiffView {
         } else {
             format!("{n} files")
         };
-        if self.skipped > 0 {
+        if self.skipped > 0 && n > 0 {
             summary.push_str(&format!(" · {} skipped", self.skipped));
         }
         if let Some(percent) = (self.scroll * 100).checked_div(self.bottom)
@@ -271,9 +325,10 @@ impl DiffView {
             hints.width -= summary.width() as u16 + 1;
             frame.render_widget(summary, keys);
         }
-        let footer = if !self.focused {
-            " Session diff".to_owned()
-        } else if n == 0 {
+        if !self.focused {
+            return;
+        }
+        let footer = if n == 0 {
             " Tab chat".to_owned()
         } else {
             let action = if self.collapsed.contains(&self.files[self.selected].path) {
@@ -292,33 +347,44 @@ impl DiffView {
     }
 }
 
-fn draw_title(frame: &mut Frame, mut area: Rect, file: &FileDiff, selected: bool, collapsed: bool) {
-    frame.render_widget(Clear, area);
+fn split_columns(file: &FileDiff) -> bool {
+    file.status == FileStatus::Modified && matches!(file.rows.first(), Some(Row::Lines { .. }))
+}
+
+fn counts(added: usize, removed: usize) -> Line<'static> {
     let mut counts = Vec::new();
-    if file.added > 0 {
-        counts.push(format!(" +{} ", file.added).green());
+    if added > 0 {
+        counts.push(format!(" +{added} ").green());
     }
-    if file.removed > 0 {
-        counts.push(format!(" -{} ", file.removed).red());
+    if removed > 0 {
+        counts.push(format!(" -{removed} ").red());
     }
-    let counts = Line::from(counts).right_aligned();
+    Line::from(counts).right_aligned()
+}
+
+fn draw_title(frame: &mut Frame, mut area: Rect, file: &FileDiff, selected: bool, collapsed: bool) {
+    let counts = counts(file.added, file.removed);
     if area.width as usize >= counts.width() + 22 {
         frame.render_widget(&counts, area);
         area.width -= counts.width() as u16;
     }
     let pointer = if selected { "❯" } else { " " };
     let arrow = if collapsed { "▸" } else { "▾" };
-    let status = format!("{pointer}{arrow} {}  ", file.status);
+    let label = match file.status {
+        FileStatus::Added => " Added  ".green(),
+        FileStatus::Deleted => " Deleted  ".red(),
+        FileStatus::Modified => " Modified  ".cyan(),
+    };
+    let color = if selected {
+        Color::Cyan
+    } else {
+        Color::DarkGray
+    };
+    let status = Line::from(vec![format!("{pointer}{arrow}").fg(color), label]);
     let path = file.path.to_string_lossy();
     let path = Line::from(plain_text(&path).bold());
-    let width = area
-        .width
-        .saturating_sub(Line::from(status.as_str()).width() as u16);
-    if selected {
-        frame.render_widget(status.cyan(), area);
-    } else {
-        frame.render_widget(status.dark_gray(), area);
-    }
+    let width = area.width.saturating_sub(status.width() as u16);
+    frame.render_widget(status, area);
     let mut name = Rect {
         x: area.right() - width,
         width,
@@ -342,7 +408,20 @@ fn draw_line(
     marker: Option<(&str, Color)>,
     offset: u16,
 ) {
-    let (sign, color) = marker.unwrap_or((" ", Color::DarkGray));
+    let (sign, color) = if let Some((sign, color)) = marker {
+        // Pair the tint with a neutral foreground for light and dark terminal defaults.
+        let tint = if color == Color::Green {
+            Color::Rgb(24, 45, 40)
+        } else {
+            Color::Rgb(55, 33, 37)
+        };
+        frame
+            .buffer_mut()
+            .set_style(area, Style::new().bg(tint).fg(Color::Rgb(226, 232, 240)));
+        (sign, color)
+    } else {
+        (" ", Color::DarkGray)
+    };
     frame.render_widget(format!("{number:>5} {sign} ").fg(color), area);
     if area.width <= GUTTER {
         return;
@@ -350,14 +429,7 @@ fn draw_line(
     area.x += GUTTER;
     area.width -= GUTTER;
     let content = Paragraph::new(plain_text(text)).scroll((0, offset));
-    frame.render_widget(
-        if marker.is_some() {
-            content.fg(color)
-        } else {
-            content
-        },
-        area,
-    );
+    frame.render_widget(content, area);
 }
 
 #[cfg(test)]
@@ -372,7 +444,7 @@ mod tests {
                 .map(|&(name, len)| {
                     Arc::new(FileDiff {
                         path: name.into(),
-                        status: "Added",
+                        status: FileStatus::Added,
                         rows: (0..len)
                             .map(|i| Row::Lines {
                                 before: None,
@@ -467,6 +539,24 @@ mod tests {
         for key in [KeyCode::Char('['), KeyCode::Char(']'), KeyCode::Enter] {
             view.handle(key);
         }
-        assert!(render(&mut view, 7)[1].contains("No changes"));
+        assert!(render(&mut view, 7)[3].contains("No changes this session"));
+    }
+
+    #[test]
+    fn added_lines_use_a_full_width_tint_and_neutral_code() {
+        let mut view = DiffView::default();
+        view.update(Ok(report(&[("new", 1)])));
+        let mut terminal = Terminal::new(TestBackend::new(50, 7)).unwrap();
+        terminal
+            .draw(|frame| view.draw(frame, frame.area()))
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        assert_eq!(buffer[(3, 1)].fg, Color::Green);
+        assert_eq!(buffer[(6, 2)].symbol(), "+");
+        assert_eq!(buffer[(6, 2)].fg, Color::Green);
+        assert_ne!(buffer[(8, 2)].fg, Color::Green);
+        assert_ne!(buffer[(8, 2)].bg, Color::Reset);
+        assert_eq!(buffer[(8, 2)].bg, buffer[(49, 2)].bg);
+        assert_eq!(view.max_pan, 0);
     }
 }

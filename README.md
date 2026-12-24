@@ -18,11 +18,16 @@ Your messages start with a cyan `❯`. The agent’s replies stream beside a gre
 
 ## Session diff
 
-The terminal has three panes. Chat sits on the left, **Session start** shows the original lines, and **Current** shows the latest lines on disk. On narrower screens the diff sits below chat. On very small screens, press Tab to switch views.
+Chat fills the terminal while there are no changes. The footer shows `No changes this session` after the initial scan. Press Tab to inspect the diff at any time.
 
-Save an edit in your editor while chat is open to see it appear in the diff. TurtleShell stays read-only. It checks the current directory about once a second and uses [similar](https://github.com/mitsuhiko/similar) to align changes across both panes. Red `-` lines show removals and green `+` lines show additions. The comparison spans all turns, excludes edits already present at startup, and clears changes you undo.
+Save an edit in your editor to open the diff alongside chat without interrupting your draft. On narrower screens the diff sits below chat. On very small screens, press Tab to switch views. Undo the last change to return to full-screen chat.
 
-Changed files stack vertically across both diff panes. Each header shows the file status and line counts. The cyan `❯` marks the selected file. Files start expanded (`▾`). Collapsed files (`▸`) keep their headers and still count toward session totals.
+TurtleShell stays read-only. It checks the current directory about once a second and uses [similar](https://github.com/mitsuhiko/similar) to compare files with their contents at startup. The comparison spans all turns and excludes edits already present at startup.
+
+- **Added** and **Deleted** files use the full diff width. A new empty file shows `Empty file` until you save content.
+- **Modified** files show the original lines under **Session start** and the latest lines under **Current**. Green `+` marks additions and red `-` marks removals.
+
+Changed files stack vertically. Each header shows the file status and line counts. The cyan `❯` marks the selected file. Files start expanded (`▾`). Collapsed files (`▸`) keep their headers and still count toward session totals.
 
 | Key | Action |
 | --- | --- |
@@ -34,7 +39,7 @@ Changed files stack vertically across both diff panes. Each header shows the fil
 | Left / Right, Home / End | Move the cursor in chat |
 | Ctrl+U | Clear the draft |
 | Page Up / Page Down | Scroll the focused view |
-| Up / Down, Left / Right | Scroll both diff panes vertically or horizontally |
+| Up / Down, Left / Right | Scroll the diff vertically or horizontally |
 | Home / End in the diff | Return to the top left or jump to the bottom |
 | Esc | Return to chat from the diff, cancel an active reply in chat, or exit an idle chat |
 | Ctrl+C | Exit at any time |

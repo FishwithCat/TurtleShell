@@ -222,7 +222,9 @@ impl Chat {
             frame.render_widget("Resize terminal", area);
             return;
         }
-        let area = if area.width >= 96 {
+        let area = if !self.diff.focused && self.diff.is_empty() {
+            area
+        } else if area.width >= 96 {
             let [chat, divider, diff] = Layout::horizontal([
                 Constraint::Percentage(34),
                 Constraint::Length(2),
@@ -280,10 +282,25 @@ impl Chat {
 
         if self.diff.focused {
             draw_bar(frame, keys, "Tab chat", "Ctrl+C exit".into());
-        } else if busy {
-            draw_bar(frame, keys, "Tab diff", "Esc cancel".into());
         } else {
-            draw_bar(frame, keys, "Tab diff", "Enter send · Esc exit".into());
+            let actions = if busy {
+                "Esc cancel"
+            } else {
+                "Enter send · Esc exit"
+            };
+            let tab = "Tab diff";
+            let available = (keys.width as usize).saturating_sub(tab.len() + 1);
+            if self.diff.is_empty() {
+                let status = self.diff.empty_status(available);
+                let mut hints = Line::from(plain_text(&status));
+                if hints.width() + Line::from(actions).width() + 3 <= available {
+                    hints.push_span(" · ");
+                    hints.push_span(actions);
+                }
+                draw_bar(frame, keys, tab, hints);
+            } else {
+                draw_bar(frame, keys, tab, actions.into());
+            }
         }
     }
 
@@ -549,6 +566,120 @@ mod tests {
         assert_eq!(chat.scroll, chat.bottom);
     }
 
+    fn render(chat: &mut Chat, w: u16, h: u16) -> Vec<String> {
+        let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+        terminal.draw(|frame| chat.draw(frame, "gpt-5.5")).unwrap();
+        terminal
+            .backend()
+            .buffer()
+            .content
+            .chunks(w as usize)
+            .map(|row| row.iter().map(|c| c.symbol()).collect::<String>())
+            .collect()
+    }
+
+    async fn refresh(
+        chat: &mut Chat,
+        stream: &mut (impl futures_util::Stream<Item = Result<crate::diff::Report>> + Unpin),
+    ) {
+        let report = tokio::time::timeout(Duration::from_secs(5), stream.next())
+            .await
+            .unwrap()
+            .unwrap();
+        chat.diff.update(report);
+    }
+
+    #[tokio::test]
+    async fn new_file_opens_the_diff_and_undo_returns_to_the_draft() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("new.rs");
+        let mut stream = std::pin::pin!(crate::diff::watch(dir.path().to_owned()));
+        let mut chat = Chat::default();
+        chat.draft.insert("draft");
+        assert!(render(&mut chat, 120, 18)[17].contains("Reading session files"));
+        refresh(&mut chat, &mut stream).await;
+        for (w, h) in [(120, 18), (80, 24), (28, 12)] {
+            let screen = render(&mut chat, w, h);
+            assert!(screen.last().unwrap().contains("No changes"));
+            assert!(!screen.iter().any(|line| line.contains("Session diff")));
+            assert!(screen[h as usize - 3].contains("draft"));
+            chat.handle(key(KeyCode::Tab));
+            assert!(
+                render(&mut chat, w, h)
+                    .iter()
+                    .any(|line| line.contains("Session diff"))
+            );
+            chat.handle(key(KeyCode::Esc));
+        }
+
+        std::fs::write(&path, "").unwrap();
+        refresh(&mut chat, &mut stream).await;
+        let screen = render(&mut chat, 120, 18).join("\n");
+        assert!(screen.contains("Added  new.rs") && screen.contains("Empty file"));
+        assert!(!screen.contains("Session start") && !screen.contains("+0"));
+        chat.handle(key(KeyCode::Char('!')));
+        assert_eq!(chat.draft.text, "draft!");
+
+        std::fs::write(&path, "fn main() {}\n").unwrap();
+        refresh(&mut chat, &mut stream).await;
+        let screen = render(&mut chat, 80, 24);
+        assert!(
+            screen
+                .iter()
+                .any(|s| s.trim_start().starts_with("1 + fn main() {}"))
+        );
+        assert!(!screen.iter().any(|s| s.contains("Empty file")));
+        chat.handle(key(KeyCode::Tab));
+        std::fs::remove_file(&path).unwrap();
+        refresh(&mut chat, &mut stream).await;
+        assert!(!chat.diff.focused);
+        let screen = render(&mut chat, 80, 24);
+        assert!(screen[23].contains("No changes this session"));
+        assert!(screen[21].contains("draft!"));
+    }
+
+    #[tokio::test]
+    async fn mixed_diff_only_splits_modified_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let old = "removed text that spans more than half the diff";
+        let new = "added text that spans more than half the diff";
+        std::fs::write(root.join("b"), "original\n").unwrap();
+        std::fs::write(root.join("c"), format!("{old}\n")).unwrap();
+        let mut stream = std::pin::pin!(crate::diff::watch(root.to_owned()));
+        let mut chat = Chat::default();
+        refresh(&mut chat, &mut stream).await;
+        std::fs::write(root.join("a"), format!("{new}\n")).unwrap();
+        std::fs::write(
+            root.join("b"),
+            "replacement text that needs horizontal scrolling\n",
+        )
+        .unwrap();
+        std::fs::remove_file(root.join("c")).unwrap();
+        refresh(&mut chat, &mut stream).await;
+
+        let screen = render(&mut chat, 80, 30);
+        assert!(screen[15].contains("+2") && screen[15].contains("-2"));
+        assert!(screen[16].contains("Added  a"));
+        assert!(screen[17].contains(new) && !screen[17].contains('│'));
+        assert!(screen[18].contains("Modified  b"));
+        assert!(screen[19].contains("Session start") && screen[19].contains("Current"));
+        assert!(screen[20].contains("original") && screen[20].contains("replacement"));
+        assert!(screen[21].contains("Deleted  c"));
+        assert!(screen[22].contains(old) && !screen[22].contains('│'));
+        chat.handle(key(KeyCode::Tab));
+        chat.handle(key(KeyCode::Char(']')));
+        chat.handle(key(KeyCode::Right));
+        let panned = render(&mut chat, 80, 30);
+        assert_ne!(panned[20], screen[20]);
+        assert_eq!(panned[17], screen[17]);
+        assert_eq!(panned[22], screen[22]);
+        chat.handle(key(KeyCode::Enter));
+        let folded = render(&mut chat, 80, 30);
+        assert!(folded[19].contains("Deleted  c"));
+        assert!(!folded.iter().any(|s| s.contains("Session start")));
+    }
+
     #[tokio::test]
     async fn session_diff_is_live_and_keeps_both_sides_in_sync() {
         let dir = tempfile::tempdir().unwrap();
@@ -557,7 +688,7 @@ mod tests {
         let mut stream = std::pin::pin!(crate::diff::watch(dir.path().to_owned()));
         let mut chat = Chat::default();
         chat.draft.insert("keep typing");
-        chat.diff.update(stream.next().await.unwrap());
+        refresh(&mut chat, &mut stream).await;
         std::fs::write(
             &path,
             format!(
@@ -566,22 +697,7 @@ mod tests {
             ),
         )
         .unwrap();
-        chat.diff.update(
-            tokio::time::timeout(Duration::from_secs(5), stream.next())
-                .await
-                .unwrap()
-                .unwrap(),
-        );
-        let render = |chat: &mut Chat, w, h| {
-            let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
-            terminal.draw(|frame| chat.draw(frame, "gpt-5.5")).unwrap();
-            let buffer = terminal.backend().buffer();
-            buffer
-                .content
-                .chunks(w as usize)
-                .map(|row| row.iter().map(|c| c.symbol()).collect::<String>())
-                .collect::<Vec<_>>()
-        };
+        refresh(&mut chat, &mut stream).await;
         for (width, height) in [(120, 18), (80, 24)] {
             let screen = render(&mut chat, width, height);
             assert!(screen.iter().any(|s| s.contains("keep typing")));
