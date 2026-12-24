@@ -378,18 +378,10 @@ impl Chat {
             }
             return;
         }
-        let area = if !self.diff.focused && self.diff.is_empty() {
+        let show_diff = self.diff.focused || !self.diff.is_empty();
+        let side_by_side = show_diff && area.width >= 96;
+        let area = if !show_diff || side_by_side {
             area
-        } else if area.width >= 96 {
-            let [chat, divider, diff] = Layout::horizontal([
-                Constraint::Percentage(34),
-                Constraint::Length(2),
-                Constraint::Fill(1),
-            ])
-            .areas(area);
-            frame.render_widget(Block::new().borders(Borders::RIGHT).dark_gray(), divider);
-            self.draw_diff(frame, diff);
-            chat
         } else if area.height >= 17 && area.width >= 38 {
             let [chat, diff] =
                 Layout::vertical([Constraint::Percentage(50), Constraint::Fill(1)]).areas(area);
@@ -401,35 +393,54 @@ impl Chat {
         } else {
             area
         };
-        let (draft, cursor) = self.draft.layout(area.width - 2, (area.height - 3).min(3));
+        // Some terminals insert IME preedit text at the cursor, shifting the rest
+        // of that row. Keep both the diff and the empty-draft hint off input rows.
+        let min_history = if side_by_side { 3 } else { 1 }; // Diff header, body and keys.
+        let history = self.draw_input(frame, area, min_history);
+        let history = if side_by_side {
+            let [chat, divider, diff] = Layout::horizontal([
+                Constraint::Percentage(34),
+                Constraint::Length(2),
+                Constraint::Fill(1),
+            ])
+            .areas(history);
+            frame.render_widget(Block::new().borders(Borders::RIGHT).dark_gray(), divider);
+            self.draw_diff(frame, diff);
+            chat
+        } else {
+            history
+        };
+        self.draw_history(frame, history, wrap_status);
+    }
+
+    fn draw_input(&self, frame: &mut Frame, area: Rect, min_history: u16) -> Rect {
+        let max_lines = (area.height - min_history - 2).min(3);
+        let (draft, cursor) = self.draft.layout(area.width - 2, max_lines);
         let [history, input] = Layout::vertical([
-            Constraint::Min(1),
+            Constraint::Min(min_history),
             Constraint::Length(draft.height() as u16 + 2),
         ])
         .areas(area);
 
-        let rules = Block::default()
+        let mut rules = Block::default()
             .borders(Borders::TOP | Borders::BOTTOM)
             .dark_gray();
+        if self.draft.text.is_empty() {
+            rules = rules.title_top(if self.turn_id.is_some() {
+                " Draft a follow-up… "
+            } else {
+                " Ask anything… "
+            });
+        }
         let [marker, editor] = Layout::horizontal([Constraint::Length(2), Constraint::Min(1)])
             .areas(rules.inner(input));
         frame.render_widget(rules, input);
         frame.render_widget(Role::User.icon(), marker);
-        let busy = self.turn_id.is_some();
-        if self.draft.text.is_empty() {
-            let hint = if busy {
-                "Draft a follow-up…"
-            } else {
-                "Ask anything…"
-            };
-            frame.render_widget(hint.dark_gray(), editor);
-        } else {
-            frame.render_widget(draft.style(Role::User.style()), editor);
-        }
+        frame.render_widget(draft.style(Role::User.style()), editor);
         if !self.diff.focused {
             frame.set_cursor_position(Position::new(editor.x + cursor.x, editor.y + cursor.y));
         }
-        self.draw_history(frame, history, wrap_status);
+        history
     }
 
     // Leave long tool commands in the scrollable history so they can wrap.
@@ -1008,12 +1019,10 @@ mod tests {
         assert_eq!(render(&mut chat, 144, 33), before);
     }
 
-    #[test]
-    fn wheel_targets_the_visible_pane_without_changing_focus() {
+    fn chat_with_diff() -> Chat {
         use crate::diff::{FileDiff, FileStatus, Report, Row};
 
         let mut chat = Chat::default();
-        chat.messages.push((Role::Agent, "history\n".repeat(50)));
         chat.diff.update(Ok(Report {
             files: vec![
                 FileDiff {
@@ -1034,6 +1043,51 @@ mod tests {
             ],
             skipped: 0,
         }));
+        chat
+    }
+
+    #[test]
+    fn draft_leaves_room_for_ime_composition_after_the_cursor() {
+        let mut chat = chat_with_diff();
+        chat.started("turn1".into());
+        let mut terminal = Terminal::new(TestBackend::new(120, 18)).unwrap();
+        for (input, x) in [(None, 3), (Some('中'), 5), (Some('文'), 7)] {
+            if let Some(c) = input {
+                assert_eq!(chat.handle(key(KeyCode::Char(c))), Action::None);
+            }
+            terminal.draw(|f| chat.draw(f, &session_info())).unwrap();
+            terminal.backend_mut().assert_cursor_position((x, 15));
+            let buffer = terminal.backend().buffer();
+            assert!((x..120).all(|col| buffer[(col, 15)].symbol() == " "));
+            assert!(chat.diff_area.x > 0 && chat.diff_area.bottom() <= 14);
+        }
+        assert_eq!(chat.draft.text, "中文");
+    }
+
+    #[test]
+    fn wide_characters_wrap_above_the_footer_in_short_terminals() {
+        let mut chat = chat_with_diff();
+        // The editor has 95 columns. The last character needs two cells.
+        chat.handle(Event::Paste("中".repeat(47)));
+        chat.handle(key(KeyCode::Char('文')));
+        for height in [7, 8, 18] {
+            let mut terminal = Terminal::new(TestBackend::new(99, height)).unwrap();
+            terminal.draw(|f| chat.draw(f, &session_info())).unwrap();
+            let y = height - 3;
+            terminal.backend_mut().assert_cursor_position((5, y));
+            let buffer = terminal.backend().buffer();
+            assert_eq!(buffer[(3, y)].symbol(), "文");
+            if height > 7 {
+                assert_eq!(buffer[(95, y - 1)].symbol(), "中");
+            }
+            assert!(chat.diff_area.height >= 3);
+        }
+    }
+
+    #[test]
+    fn wheel_targets_the_visible_pane_without_changing_focus() {
+        let mut chat = chat_with_diff();
+        chat.messages.push((Role::Agent, "history\n".repeat(50)));
         for (w, h, x, y) in [(120, 18, 80, 6), (80, 24, 12, 19)] {
             let before = render(&mut chat, w, h);
             assert!(
