@@ -17,6 +17,8 @@ use super::plain_text;
 use crate::diff::{Compact, FileDiff, FileStatus, Report, Row};
 
 const GUTTER: u16 = 8;
+const MAX_ALIGNED_PATH: usize = 48;
+const SESSION_TITLE: &str = " Session diff";
 
 #[derive(Default)]
 enum Scan {
@@ -152,8 +154,7 @@ pub(super) struct DiffView {
     widest_split: u16,
     rows: usize,
     max_pan: u16,
-    removed: usize,
-    added: usize,
+    summary: DiffSummary,
 }
 
 impl DiffView {
@@ -209,8 +210,7 @@ impl DiffView {
                 if files.is_empty() && !self.files.is_empty() {
                     self.focused = false;
                 }
-                self.removed = files.iter().map(|file| file.removed).sum();
-                self.added = files.iter().map(|file| file.added).sum();
+                self.summary = DiffSummary::new(&files);
                 self.files = files;
                 self.show_all &= self.in_content() && self.files[self.selected].compact.is_some();
                 self.reflow();
@@ -419,11 +419,9 @@ impl DiffView {
             Constraint::Fill(1),
         ])
         .areas(area);
-        frame.render_widget(" Session diff".bold(), header);
-        let totals = counts(self.added, self.removed);
-        if header.width as usize >= totals.width() + 14 {
-            frame.render_widget(totals, header);
-        }
+        frame.render_widget(SESSION_TITLE.bold(), header);
+        self.summary
+            .draw_counts(frame, header, SESSION_TITLE.len(), None);
 
         if self.width != area.width {
             // Keep the first visible source line in place when wrapping changes.
@@ -473,7 +471,8 @@ impl DiffView {
         for (index, file) in self.files[..end].iter().enumerate().skip(self.top_file()) {
             let Some(title) = lines.next() else { break };
             // Keep the filename visible when the viewport starts inside a hunk.
-            draw_title(frame, title, file, self.focused && index == self.selected);
+            self.summary
+                .draw_title(frame, title, file, self.focused && index == self.selected);
             if !self.is_expanded(index) {
                 continue;
             }
@@ -614,41 +613,96 @@ fn split_columns(file: &FileDiff) -> bool {
     file.status == FileStatus::Modified && matches!(file.rows.first(), Some(Row::Lines { .. }))
 }
 
-fn counts(added: usize, removed: usize) -> Line<'static> {
-    let mut counts = Vec::new();
-    if added > 0 {
-        counts.push(format!(" +{added} ").green());
-    }
-    if removed > 0 {
-        counts.push(format!(" -{removed} ").red());
-    }
-    Line::from(counts).right_aligned()
+#[derive(Default)]
+struct DiffSummary {
+    title_width: usize,
+    added: usize,
+    removed: usize,
 }
 
-fn draw_title(frame: &mut Frame, mut area: Rect, file: &FileDiff, selected: bool) {
-    let counts = counts(file.added, file.removed);
-    if area.width as usize >= counts.width() + 22 {
-        frame.render_widget(&counts, area);
-        area.width -= counts.width() as u16;
+impl DiffSummary {
+    fn new(files: &[Arc<FileDiff>]) -> Self {
+        // A very long path can extend past the shared column without moving every count.
+        let path_width = files
+            .iter()
+            .map(|file| plain_text(&file.path.to_string_lossy()).width())
+            .filter(|&width| width <= MAX_ALIGNED_PATH)
+            .max()
+            .unwrap_or_default();
+        Self {
+            title_width: SESSION_TITLE.len().max("❯ M ".width() + path_width),
+            added: files.iter().map(|file| file.added).sum(),
+            removed: files.iter().map(|file| file.removed).sum(),
+        }
     }
-    let pointer = if selected { "❯" } else { " " };
-    let label = match file.status {
-        FileStatus::Added => " A ".green(),
-        FileStatus::Deleted => " U ".red(),
-        FileStatus::Modified => " M ".yellow(),
-    };
-    let status = Line::from(vec![pointer.into(), label]);
-    let path = file.path.to_string_lossy();
-    let path = Line::from(plain_text(&path));
-    let path = if selected { path.bold() } else { path };
-    let width = area.width.saturating_sub(status.width() as u16);
-    frame.render_widget(status, area);
-    let name = Rect {
-        x: area.right() - width,
-        width,
-        ..area
-    };
-    super::draw_path(frame, name, path);
+
+    fn draw_counts(
+        &self,
+        frame: &mut Frame,
+        mut area: Rect,
+        title_width: usize,
+        file: Option<&FileDiff>,
+    ) -> Rect {
+        let (added, removed, min_title) = match file {
+            Some(file) => (file.added, file.removed, 22),
+            None => (self.added, self.removed, SESSION_TITLE.len() + 1),
+        };
+        if added == 0 && removed == 0 {
+            return area;
+        }
+        // Reserve a sign, digits and a space on each side of each count.
+        let width = |n: usize| n.checked_ilog10().map_or(0, |digits| digits as usize + 4);
+        let mut plus = width(self.added);
+        let mut minus = width(self.removed);
+        let available = usize::from(area.width);
+        if available < min_title + plus + minus {
+            // Use only the cells needed by this row in a narrow pane.
+            plus = width(added);
+            minus = width(removed);
+            if available < min_title + plus + minus {
+                return area;
+            }
+        }
+        let start = (self.title_width.max(title_width) + 1).min(available - plus - minus);
+        area.width = start as u16;
+        let mut x = area.right();
+        for (count, width, sign, color) in [
+            (added, plus, '+', Color::Green),
+            (removed, minus, '-', Color::Red),
+        ] {
+            if count > 0 {
+                let column = Rect::new(x, area.y, width as u16, area.height);
+                let text = Line::from(format!("{sign}{count} "))
+                    .fg(color)
+                    .right_aligned();
+                frame.render_widget(text, column);
+            }
+            x += width as u16;
+        }
+        area
+    }
+
+    fn draw_title(&self, frame: &mut Frame, area: Rect, file: &FileDiff, selected: bool) {
+        let pointer = if selected { "❯" } else { " " };
+        let label = match file.status {
+            FileStatus::Added => " A ".green(),
+            FileStatus::Deleted => " U ".red(),
+            FileStatus::Modified => " M ".yellow(),
+        };
+        let status = Line::from(vec![pointer.into(), label]);
+        let path = file.path.to_string_lossy();
+        let path = Line::from(plain_text(&path));
+        let path = if selected { path.bold() } else { path };
+        let area = self.draw_counts(frame, area, status.width() + path.width(), Some(file));
+        let width = area.width.saturating_sub(status.width() as u16);
+        frame.render_widget(status, area);
+        let name = Rect {
+            x: area.right() - width,
+            width,
+            ..area
+        };
+        super::draw_path(frame, name, path);
+    }
 }
 
 fn draw_line(
@@ -711,15 +765,54 @@ mod tests {
     }
 
     fn render(view: &mut DiffView, height: u16) -> Vec<String> {
-        let mut terminal = Terminal::new(TestBackend::new(72, height)).unwrap();
+        render_at_width(view, 72, height)
+    }
+
+    fn render_at_width(view: &mut DiffView, width: u16, height: u16) -> Vec<String> {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
         terminal.draw(|f| view.draw(f, f.area())).unwrap();
         terminal
             .backend()
             .buffer()
             .content
-            .chunks(72)
+            .chunks(usize::from(width))
             .map(|row| row.iter().map(|cell| cell.symbol()).collect())
             .collect()
+    }
+
+    #[test]
+    fn counts_stay_aligned_near_paths_as_the_pane_widens() {
+        let mut changes = report(&[("a.rs", 10), ("src/文件/main.rs", 1), ("z.rs", 0)]);
+        let modified = Arc::get_mut(&mut changes.files[1]).unwrap();
+        modified.status = FileStatus::Modified;
+        modified.removed = 2;
+        let deleted = Arc::get_mut(&mut changes.files[2]).unwrap();
+        deleted.status = FileStatus::Deleted;
+        deleted.removed = 20;
+        let mut view = DiffView::default();
+        view.update(Ok(changes));
+        for width in [40, 240] {
+            let rows = render_at_width(&mut view, width, 6);
+            assert_eq!(rows[0].trim_end(), " Session diff         +11  -22");
+            assert_eq!(rows[1].trim_end(), "  A a.rs              +10");
+            assert_eq!(rows[2].trim_end(), "  M src/文 件 /main.rs   +1   -2");
+            assert_eq!(rows[3].trim_end(), "  U z.rs                   -20");
+        }
+    }
+
+    #[test]
+    fn long_paths_use_spare_width_without_pushing_other_counts_away() {
+        let long = format!("src/{}file.rs", "nested/".repeat(10));
+        let mut view = DiffView::default();
+        view.update(Ok(report(&[("a.rs", 1), (&long, 2)])));
+        let wide = render_at_width(&mut view, 240, 5);
+        assert_eq!(wide[1].trim_end(), "  A a.rs       +1");
+        assert_eq!(wide[2].trim_end(), format!("  A {long}  +2"));
+        let narrow = render_at_width(&mut view, 28, 5);
+        assert!(narrow[2].starts_with("  A …"));
+        assert!(narrow[2].ends_with("file.rs +2 "));
+        let tiny = render_at_width(&mut view, 16, 5);
+        assert!(tiny[2].ends_with("file.rs"));
     }
 
     #[test]
@@ -735,8 +828,8 @@ mod tests {
             file.status = status;
             terminal
                 .draw(|frame| {
-                    draw_title(frame, Rect::new(0, 0, 12, 1), file, false);
-                    draw_title(frame, Rect::new(0, 1, 12, 1), file, true);
+                    DiffSummary::default().draw_title(frame, Rect::new(0, 0, 12, 1), file, false);
+                    DiffSummary::default().draw_title(frame, Rect::new(0, 1, 12, 1), file, true);
                 })
                 .unwrap();
             let buffer = terminal.backend().buffer();
