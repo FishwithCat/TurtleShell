@@ -399,7 +399,7 @@ impl Chat {
             return;
         }
         // Some terminals insert IME preedit text at the cursor, shifting the rest
-        // of that row. Keep both the diff and the idle hint off input rows.
+        // of that row. Keep the diff off input rows.
         let min_history = if side_by_side { 3 } else { 1 }; // Diff header, body and keys.
         let history = self.draw_input(frame, area, min_history);
         let history = if side_by_side {
@@ -438,12 +438,9 @@ impl Chat {
         ])
         .areas(area);
 
-        let mut rules = Block::default()
+        let rules = Block::default()
             .borders(Borders::TOP | Borders::BOTTOM)
             .dark_gray();
-        if self.turn_id.is_none() && self.draft.text.is_empty() {
-            rules = rules.title_top(" Ask anything… ");
-        }
         let [marker, editor] = Layout::horizontal([Constraint::Length(2), Constraint::Min(1)])
             .areas(rules.inner(input));
         frame.render_widget(rules, input);
