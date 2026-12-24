@@ -1123,7 +1123,7 @@ mod tests {
         assert!(
             screen
                 .iter()
-                .any(|s| s.trim_start().starts_with("1 + fn main() {}"))
+                .any(|s| s.trim_start().starts_with("1  fn main() {}"))
         );
         assert!(!screen.iter().any(|s| s.contains("Empty file")));
         chat.handle(key(KeyCode::Tab));

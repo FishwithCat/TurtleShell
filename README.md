@@ -32,7 +32,8 @@ Edits made by Codex or in your editor open the diff alongside chat without inter
 
 TurtleShell checks the current directory about once a second and uses [similar](https://github.com/mitsuhiko/similar) to compare files with their contents at startup. The comparison spans all turns and excludes edits already present at startup.
 
-- **Added** and **Deleted** files use the full diff width. A new empty file shows `Empty file` until you save content.
+- **Added** files use the terminal’s default colors and wrap long lines to fit the pane. Line numbers appear once per source line. A new empty file shows `Empty file` until you save content.
+- **Deleted** files use the full diff width and mark each removed line with a red `-`.
 - **Modified** files show the original lines under **Session start** and the latest lines under **Current**. Green `+` marks additions and red `-` marks removals.
 
 Changed files stack vertically. Each header shows the file status and line counts. The cyan `❯` marks the selected file. Files start expanded (`▾`). Collapsed files (`▸`) keep their headers and still count toward session totals.
@@ -50,7 +51,7 @@ Use the mouse wheel or trackpad to scroll the pane under the pointer without cha
 | Ctrl+U | Clear the draft |
 | Page Up / Page Down | Scroll the focused view |
 | Up / Down | Scroll the focused view one line at a time |
-| Left / Right in the diff | Scroll horizontally |
+| Left / Right in the diff | Scroll modified and deleted files horizontally |
 | Home / End in the diff | Return to the top left or jump to the bottom |
 | Esc | Return to chat from the diff, cancel an active reply in chat, or exit an idle chat |
 | Ctrl+C | Exit at any time |

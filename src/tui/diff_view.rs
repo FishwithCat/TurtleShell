@@ -10,6 +10,8 @@ use ratatui::{
     text::Line,
     widgets::{Paragraph, Wrap},
 };
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
 
 use super::plain_text;
 use crate::diff::{FileDiff, FileStatus, Report, Row};
@@ -24,12 +26,100 @@ enum Scan {
     Failed(String),
 }
 
+// Only expanded new files with long lines need an index of screen rows.
+// Each entry points to a source row and a byte offset at a grapheme boundary.
+struct FileLayout {
+    start: usize,
+    wrapped: Vec<(usize, usize)>,
+}
+
+impl FileLayout {
+    fn wrap(&mut self, file: &FileDiff, width: u16) {
+        let width = usize::from(width.saturating_sub(added_gutter(file)));
+        if width < 2 || usize::from(file.width) <= width {
+            return;
+        }
+        for (row, value) in file.rows.iter().enumerate() {
+            self.wrapped.push((row, 0));
+            let Row::Lines {
+                after: Some((_, text)),
+                ..
+            } = value
+            else {
+                continue;
+            };
+            if text.len() <= width {
+                continue;
+            }
+            if text.is_ascii() {
+                self.wrapped
+                    .extend((width..text.len()).step_by(width).map(|byte| (row, byte)));
+                continue;
+            }
+            let mut column = 0;
+            for (byte, grapheme) in text.grapheme_indices(true) {
+                let cells = grapheme.width();
+                if column > 0 && column + cells > width {
+                    self.wrapped.push((row, byte));
+                    column = 0;
+                }
+                column += cells;
+            }
+        }
+    }
+
+    fn draw_added(&self, frame: &mut Frame, line: Rect, file: &FileDiff, offset: usize) {
+        let (row, byte) = self.source(offset);
+        match &file.rows[row] {
+            Row::Note(note) => frame.render_widget(format!("   {note}").dark_gray(), line),
+            Row::Lines {
+                after: Some((number, text)),
+                ..
+            } => {
+                let end = match self.wrapped.get(offset + 1) {
+                    Some(&(next, end)) if next == row => end,
+                    _ => text.len(),
+                };
+                let gutter = added_gutter(file);
+                if byte == 0 {
+                    let digits = usize::from(gutter - 2);
+                    frame.render_widget(format!("{number:>digits$}").dark_gray(), line);
+                }
+                if line.width > gutter {
+                    let area = Rect::new(line.x + gutter, line.y, line.width - gutter, 1);
+                    frame.render_widget(plain_text(&text[byte..end]), area);
+                }
+            }
+            Row::Lines { after: None, .. } => {}
+        }
+    }
+
+    fn height(&self, file: &FileDiff) -> usize {
+        self.wrapped.len().max(file.rows.len())
+    }
+
+    fn source(&self, offset: usize) -> (usize, usize) {
+        self.wrapped.get(offset).copied().unwrap_or((offset, 0))
+    }
+
+    fn offset(&self, source: (usize, usize)) -> usize {
+        if self.wrapped.is_empty() {
+            source.0
+        } else {
+            self.wrapped
+                .partition_point(|&pos| pos <= source)
+                .saturating_sub(1)
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct DiffView {
     pub focused: bool,
     files: Vec<Arc<FileDiff>>,
     collapsed: BTreeSet<PathBuf>,
-    starts: Vec<usize>,
+    layouts: Vec<FileLayout>,
+    width: u16,
     selected: usize,
     scan: Scan,
     scroll: usize,
@@ -71,14 +161,15 @@ impl DiffView {
         match result {
             Ok(Report { files, skipped }) => {
                 // Anchor the viewport to a path when earlier files change size or disappear.
-                let mut offset = 0;
+                let mut source = (0, 0);
                 let mut above = 0;
                 if let Some(old) = self.files.get(self.selected) {
-                    let start = self.starts[self.selected];
+                    let start = self.layouts[self.selected].start;
                     above = start.saturating_sub(self.scroll);
                     self.selected = match files.binary_search_by(|f| f.path.cmp(&old.path)) {
                         Ok(index) => {
-                            offset = self.scroll.saturating_sub(start);
+                            source = self.layouts[self.selected]
+                                .source(self.scroll.saturating_sub(start));
                             index
                         }
                         Err(index) => index.min(files.len().saturating_sub(1)),
@@ -97,8 +188,11 @@ impl DiffView {
                 self.files = files;
                 self.reflow();
                 self.scroll = self.files.get(self.selected).map_or(0, |file| {
-                    self.starts[self.selected].saturating_sub(above)
-                        + offset.min(file.rows.len().saturating_sub(1))
+                    let layout = &self.layouts[self.selected];
+                    layout.start.saturating_sub(above)
+                        + layout
+                            .offset(source)
+                            .min(layout.height(file).saturating_sub(1))
                 });
             }
             Err(error) => {
@@ -112,28 +206,34 @@ impl DiffView {
     }
 
     fn reflow(&mut self) {
-        self.starts.clear();
+        self.layouts.clear();
         self.rows = 0;
         self.widest_single = 0;
         self.widest_split = 0;
         for file in &self.files {
-            self.starts.push(self.rows);
+            let mut layout = FileLayout {
+                start: self.rows,
+                wrapped: Vec::new(),
+            };
             self.rows += 1;
             if !self.collapsed.contains(&file.path) {
-                self.rows += file.rows.len();
-                if split_columns(file) {
+                if file.status == FileStatus::Added {
+                    layout.wrap(file, self.width);
+                } else if split_columns(file) {
                     self.rows += 1; // Session start / Current labels
                     self.widest_split = self.widest_split.max(file.width);
                 } else {
                     self.widest_single = self.widest_single.max(file.width);
                 }
+                self.rows += layout.height(file);
             }
+            self.layouts.push(layout);
         }
     }
 
     fn top_file(&self) -> usize {
-        self.starts
-            .partition_point(|&start| start <= self.scroll)
+        self.layouts
+            .partition_point(|layout| layout.start <= self.scroll)
             .saturating_sub(1)
     }
 
@@ -155,7 +255,7 @@ impl DiffView {
                 } else {
                     (self.selected + n - 1) % n
                 };
-                self.scroll = self.starts[self.selected].min(self.bottom);
+                self.scroll = self.layouts[self.selected].start.min(self.bottom);
                 self.horizontal = 0;
             }
             KeyCode::Enter if n > 0 => {
@@ -164,7 +264,7 @@ impl DiffView {
                     self.collapsed.insert(path.clone());
                 }
                 self.reflow();
-                self.scroll = self.starts[self.selected];
+                self.scroll = self.layouts[self.selected].start;
                 self.horizontal = 0;
             }
             KeyCode::Up => self.scroll_to(self.scroll.saturating_sub(1)),
@@ -210,6 +310,20 @@ impl DiffView {
             frame.render_widget(totals, header);
         }
 
+        if self.width != area.width {
+            // Keep the first visible source line in place when wrapping changes.
+            let top = self.top_file();
+            let source = self
+                .layouts
+                .get(top)
+                .map(|layout| layout.source(self.scroll - layout.start));
+            self.width = area.width;
+            self.reflow();
+            if let Some(source) = source {
+                let layout = &self.layouts[top];
+                self.scroll = layout.start + layout.offset(source);
+            }
+        }
         let single_width = area.width.saturating_sub(GUTTER);
         let split_width = left.width.min(right.width).saturating_sub(GUTTER);
         self.max_pan = self
@@ -220,7 +334,7 @@ impl DiffView {
         self.page = usize::from(body.height.saturating_sub(2).max(1));
         self.bottom = self.rows.saturating_sub(body.height.into());
         self.scroll = self.scroll.min(self.bottom);
-        if let Some(&start) = self.starts.get(self.selected)
+        if let Some(&FileLayout { start, .. }) = self.layouts.get(self.selected)
             && start >= self.scroll + usize::from(body.height) - 1
         {
             self.scroll = start.min(self.bottom);
@@ -244,7 +358,14 @@ impl DiffView {
             if collapsed {
                 continue;
             }
-            let skip = self.scroll.saturating_sub(self.starts[index]);
+            let layout = &self.layouts[index];
+            let skip = self.scroll.saturating_sub(layout.start);
+            if file.status == FileStatus::Added {
+                for (offset, line) in (skip..layout.height(file)).zip(&mut lines) {
+                    layout.draw_added(frame, line, file, offset);
+                }
+                continue;
+            }
             if skip > file.rows.len() {
                 // Only the pinned filename remains as the column labels scroll away.
                 continue;
@@ -337,7 +458,8 @@ impl DiffView {
                 "fold"
             };
             let extra = match hints.width {
-                56.. => " · ↑↓ scroll · ←→ pan · Tab chat",
+                56.. if self.max_pan > 0 => " · ↑↓ scroll · ←→ pan · Tab chat",
+                46.. => " · ↑↓ scroll · Tab chat",
                 35.. => " · Tab chat",
                 _ => "",
             };
@@ -345,6 +467,11 @@ impl DiffView {
         };
         frame.render_widget(footer.fg(color), hints);
     }
+}
+
+fn added_gutter(file: &FileDiff) -> u16 {
+    // One leading space, the line number, and two spaces before the text.
+    file.added.max(1).ilog10() as u16 + 4
 }
 
 fn split_columns(file: &FileDiff) -> bool {
@@ -510,7 +637,7 @@ mod tests {
         view.update(Ok(report(&[("a", 1), ("b", 3), ("c", 18), ("d", 2)])));
         let screen = render(&mut view, 10);
         assert!(screen[1].contains("❯▾ Added  c"));
-        assert!(screen[2].contains("2 + c code"));
+        assert!(screen[2].contains("2  c code"));
         view.handle(KeyCode::Enter);
         view.update(Ok(report(&[("b", 30), ("c", 20), ("d", 2)])));
         let screen = render(&mut view, 14);
@@ -536,7 +663,41 @@ mod tests {
     }
 
     #[test]
-    fn added_lines_use_a_full_width_tint_and_neutral_code() {
+    fn added_lines_wrap_at_grapheme_boundaries_and_keep_their_place() {
+        let make_report = || {
+            let mut report = report(&[("doc.md", 6)]);
+            let file = Arc::get_mut(&mut report.files[0]).unwrap();
+            let text = format!("{}新增e\u{301}nd", "a".repeat(67));
+            file.width = text.width() as u16;
+            file.rows[0] = Row::Lines {
+                before: None,
+                after: Some((1, text)),
+                changed: true,
+            };
+            report
+        };
+        let mut view = DiffView::default();
+        view.update(Ok(make_report()));
+        let screen = render(&mut view, 7);
+        assert!(screen[1].contains("+6"));
+        assert_eq!(screen[2].trim_end(), format!(" 1  {}", "a".repeat(67)));
+        assert!(screen[3].starts_with("    新 增 e\u{301}nd"));
+        assert!(screen[4].starts_with(" 2  doc.md code"));
+        assert_eq!(view.max_pan, 0);
+        view.handle(KeyCode::Down);
+        view.update(Ok(make_report()));
+        assert_eq!(render(&mut view, 7)[2], screen[3]);
+        view.handle(KeyCode::Down);
+        let mut terminal = Terminal::new(TestBackend::new(90, 7)).unwrap();
+        terminal.draw(|f| view.draw(f, f.area())).unwrap();
+        assert_eq!(view.scroll, 1);
+        assert_eq!(render(&mut view, 7)[2], screen[4]);
+        view.handle(KeyCode::End);
+        assert!(render(&mut view, 7)[5].starts_with(" 6  doc.md code"));
+    }
+
+    #[test]
+    fn added_files_use_terminal_colors_and_quiet_line_numbers() {
         let mut view = DiffView::default();
         view.update(Ok(report(&[("new", 1)])));
         let mut terminal = Terminal::new(TestBackend::new(50, 7)).unwrap();
@@ -545,11 +706,13 @@ mod tests {
             .unwrap();
         let buffer = terminal.backend().buffer();
         assert_eq!(buffer[(3, 1)].fg, Color::Green);
-        assert_eq!(buffer[(6, 2)].symbol(), "+");
-        assert_eq!(buffer[(6, 2)].fg, Color::Green);
-        assert_ne!(buffer[(8, 2)].fg, Color::Green);
-        assert_ne!(buffer[(8, 2)].bg, Color::Reset);
-        assert_eq!(buffer[(8, 2)].bg, buffer[(49, 2)].bg);
+        assert_eq!(buffer[(1, 2)].symbol(), "1");
+        assert_eq!(buffer[(1, 2)].fg, Color::DarkGray);
+        assert_eq!(buffer[(4, 2)].symbol(), "n");
+        assert_eq!(buffer[(4, 2)].fg, Color::Reset);
+        for x in 0..50 {
+            assert_eq!(buffer[(x, 2)].bg, Color::Reset);
+        }
         assert_eq!(view.max_pan, 0);
     }
 }
