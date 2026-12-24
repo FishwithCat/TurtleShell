@@ -38,22 +38,27 @@ TurtleShell checks the current directory about once a second and uses [similar](
 
 Changed files stack vertically. Each header shows the file status and line counts. The cyan `❯` marks the selected file. Files start expanded (`▾`). Collapsed files (`▸`) keep their headers and still count toward session totals.
 
-Use the mouse wheel or trackpad to scroll the pane under the pointer without changing keyboard focus. If your terminal handles scrolling itself, use the arrow keys or Page Up and Page Down.
+Press Tab to focus the file list. Use Up and Down to select a file, then press Enter to read it. Enter also expands a collapsed file. Press Esc once to return to the list and again to return to chat.
+
+| Key | File list | File contents |
+| --- | --- | --- |
+| Up / Down | Select the previous or next file, wrapping at either end | Scroll one line within the selected file |
+| Left / Right | Collapse or expand the selected file | Scroll wide modified or deleted files horizontally |
+| Page Up / Page Down | Scroll the diff by one page | Scroll the selected file by one page |
+| Home / End | Jump to the first or last file | Jump to the top left or bottom of the selected file |
+
+Use the mouse wheel or trackpad to scroll the pane under the pointer without changing keyboard focus.
 
 | Key | Action |
 | --- | --- |
-| Tab | Switch focus between chat and the diff |
-| `[` / `]` in the diff | Jump to the previous or next file, wrapping around at either end |
-| Enter in the diff | Collapse or expand the selected file |
+| Tab | Focus the file list from chat, or return to chat from either diff mode |
 | Enter in chat | Send your message |
 | Ctrl+J | Insert a newline |
 | Left / Right, Home / End | Move the cursor in chat |
 | Ctrl+U | Clear the draft |
-| Page Up / Page Down | Scroll the focused view |
-| Up / Down | Scroll the focused view one line at a time |
-| Left / Right in the diff | Scroll modified and deleted files horizontally |
-| Home / End in the diff | Return to the top left or jump to the bottom |
-| Esc | Return to chat from the diff, cancel an active reply in chat, or exit an idle chat |
+| Page Up / Page Down in chat | Scroll chat by one page |
+| Up / Down in chat | Scroll chat one line at a time |
+| Esc in chat | Cancel an active reply or exit an idle chat |
 | Ctrl+C | Exit at any time |
 
 The snapshot stays in memory and includes untracked files. TurtleShell respects `.gitignore` and `.ignore`, skips `.git` and symlinks, and reports unreadable paths as skipped. Binary files, non-UTF-8 files, files over 50,000 lines, and files beyond the 64 MiB text snapshot budget get a summary. For files over 1 MiB, TurtleShell checks only size and modification time, so restoring their original contents can still leave them listed.

@@ -210,7 +210,7 @@ impl Chat {
         {
             let pointer = Position::new(mouse.column, mouse.row);
             if self.diff_area.contains(pointer) {
-                self.diff.handle(code);
+                self.diff.handle_scroll(code);
             } else {
                 self.scroll_text(code);
             }
@@ -227,7 +227,7 @@ impl Chat {
                 let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
                 match key.code {
                     KeyCode::Char('c' | 'd') if ctrl => return Action::Quit,
-                    KeyCode::Tab | KeyCode::BackTab => self.diff.focused = !self.diff.focused,
+                    KeyCode::Tab | KeyCode::BackTab => self.diff.toggle_focus(),
                     code if self.diff.focused => self.diff.handle(code),
                     KeyCode::Esc if self.turn_id.is_some() => return Action::Cancel,
                     KeyCode::Esc => return Action::Quit,
@@ -1219,13 +1219,16 @@ mod tests {
         assert!(screen[21].contains("Deleted  c"));
         assert!(screen[22].contains(old) && !screen[22].contains('│'));
         chat.handle(key(KeyCode::Tab));
-        chat.handle(key(KeyCode::Char(']')));
+        chat.handle(key(KeyCode::Down));
+        chat.handle(key(KeyCode::Enter));
+        assert!(render(&mut chat, 80, 30)[28].contains("←→ pan"));
         chat.handle(key(KeyCode::Right));
         let panned = render(&mut chat, 80, 30);
         assert_ne!(panned[20], screen[20]);
         assert_eq!(panned[17], screen[17]);
         assert_eq!(panned[22], screen[22]);
-        chat.handle(key(KeyCode::Enter));
+        chat.handle(key(KeyCode::Esc));
+        chat.handle(key(KeyCode::Left));
         let folded = render(&mut chat, 80, 30);
         assert!(folded[19].contains("Deleted  c"));
         assert!(!folded.iter().any(|s| s.contains("Session start")));
@@ -1265,7 +1268,7 @@ mod tests {
         }
         chat.handle(key(KeyCode::Tab));
         chat.handle(key(KeyCode::Char('x')));
-        assert_eq!(chat.handle(key(KeyCode::Enter)), Action::None);
+        assert_eq!(chat.handle(key(KeyCode::Left)), Action::None);
         let folded = render(&mut chat, 80, 24);
         assert!(
             folded.iter().any(|s| s.contains("❯▸ Modified  demo.rs")
@@ -1298,6 +1301,9 @@ mod tests {
                 .any(|s| s.contains("before") && s.contains("after"))
         );
         assert_eq!(chat.handle(key(KeyCode::Esc)), Action::None);
+        assert!(chat.diff.focused);
+        assert_eq!(chat.handle(key(KeyCode::Esc)), Action::None);
+        assert!(!chat.diff.focused);
         assert_eq!(chat.draft.text, "keep typing");
         chat.handle(key(KeyCode::Char('[')));
         chat.handle(key(KeyCode::Char(']')));

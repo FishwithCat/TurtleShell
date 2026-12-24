@@ -116,6 +116,7 @@ impl FileLayout {
 #[derive(Default)]
 pub(super) struct DiffView {
     pub focused: bool,
+    in_content: bool,
     files: Vec<Arc<FileDiff>>,
     collapsed: BTreeSet<PathBuf>,
     layouts: Vec<FileLayout>,
@@ -123,8 +124,7 @@ pub(super) struct DiffView {
     selected: usize,
     scan: Scan,
     scroll: usize,
-    bottom: usize,
-    page: usize,
+    height: usize,
     horizontal: u16,
     skipped: usize,
     widest_single: u16,
@@ -172,7 +172,11 @@ impl DiffView {
                                 .source(self.scroll.saturating_sub(start));
                             index
                         }
-                        Err(index) => index.min(files.len().saturating_sub(1)),
+                        Err(index) => {
+                            self.in_content = false;
+                            self.horizontal = 0;
+                            index.min(files.len().saturating_sub(1))
+                        }
                     };
                 }
                 self.collapsed
@@ -181,7 +185,6 @@ impl DiffView {
                 self.scan = Scan::Ready;
                 if files.is_empty() && !self.files.is_empty() {
                     self.focused = false;
-                    self.horizontal = 0;
                 }
                 self.removed = files.iter().map(|file| file.removed).sum();
                 self.added = files.iter().map(|file| file.added).sum();
@@ -237,52 +240,102 @@ impl DiffView {
             .saturating_sub(1)
     }
 
-    fn scroll_to(&mut self, row: usize) {
-        let row = row.min(self.bottom);
-        if row != self.scroll {
-            self.scroll = row;
-            self.selected = self.top_file();
+    fn scroll_bounds(&self) -> (usize, usize) {
+        let bottom = self.rows.saturating_sub(self.height);
+        if !self.in_content {
+            return (0, bottom);
         }
+        // Keep the selected file in view, even if the last page also shows other files.
+        let start = self.layouts[self.selected].start.min(bottom);
+        let end = self
+            .layouts
+            .get(self.selected + 1)
+            .map_or(self.rows, |layout| layout.start);
+        (start, end.saturating_sub(self.height).max(start))
+    }
+
+    pub fn toggle_focus(&mut self) {
+        self.focused = !self.focused;
+        self.in_content = false;
+        self.horizontal = 0;
     }
 
     pub fn handle(&mut self, code: KeyCode) {
         let n = self.files.len();
         match code {
+            KeyCode::Esc if self.in_content => {
+                self.in_content = false;
+                self.horizontal = 0;
+            }
             KeyCode::Esc => self.focused = false,
-            KeyCode::Char('[' | ']') if n > 0 => {
-                self.selected = if code == KeyCode::Char(']') {
+            _ if self.in_content => self.handle_scroll(code),
+            KeyCode::Up | KeyCode::Down if n > 0 => {
+                self.selected = if code == KeyCode::Down {
                     (self.selected + 1) % n
                 } else {
                     (self.selected + n - 1) % n
                 };
-                self.scroll = self.layouts[self.selected].start.min(self.bottom);
-                self.horizontal = 0;
-            }
-            KeyCode::Enter if n > 0 => {
-                let path = &self.files[self.selected].path;
-                if !self.collapsed.remove(path) {
-                    self.collapsed.insert(path.clone());
-                }
-                self.reflow();
                 self.scroll = self.layouts[self.selected].start;
                 self.horizontal = 0;
             }
-            KeyCode::Up => self.scroll_to(self.scroll.saturating_sub(1)),
-            KeyCode::Down => self.scroll_to(self.scroll + 1),
-            KeyCode::PageUp => self.scroll_to(self.scroll.saturating_sub(self.page)),
-            KeyCode::PageDown => self.scroll_to(self.scroll + self.page),
-            KeyCode::Home => {
-                self.selected = 0;
-                self.scroll = 0;
+            KeyCode::Left | KeyCode::Right | KeyCode::Enter if n > 0 => {
+                let path = &self.files[self.selected].path;
+                let changed = if code == KeyCode::Left {
+                    self.collapsed.insert(path.clone())
+                } else {
+                    self.collapsed.remove(path)
+                };
+                if changed {
+                    self.reflow();
+                    self.scroll = self.layouts[self.selected].start;
+                }
+                self.in_content = code == KeyCode::Enter;
                 self.horizontal = 0;
             }
-            KeyCode::End => {
-                self.scroll = self.bottom;
-                self.selected = n.saturating_sub(1);
+            _ => self.handle_scroll(code),
+        }
+    }
+
+    // Wheel events always scroll, even when the arrow keys navigate file headers.
+    pub fn handle_scroll(&mut self, code: KeyCode) {
+        let (top, bottom) = self.scroll_bounds();
+        let page = self.height.saturating_sub(2).max(1);
+        let row = match code {
+            KeyCode::Up => self.scroll.saturating_sub(1),
+            KeyCode::Down => self.scroll + 1,
+            KeyCode::PageUp => self.scroll.saturating_sub(page),
+            KeyCode::PageDown => self.scroll + page,
+            KeyCode::Home => {
+                self.horizontal = 0;
+                self.scroll = top;
+                if !self.in_content {
+                    self.selected = 0;
+                }
+                return;
             }
-            KeyCode::Left => self.horizontal = self.horizontal.saturating_sub(8),
-            KeyCode::Right => self.horizontal = self.horizontal.saturating_add(8).min(self.max_pan),
-            _ => {}
+            KeyCode::End => {
+                self.scroll = bottom;
+                if !self.in_content {
+                    self.selected = self.files.len().saturating_sub(1);
+                }
+                return;
+            }
+            KeyCode::Left => {
+                self.horizontal = self.horizontal.saturating_sub(8);
+                return;
+            }
+            KeyCode::Right => {
+                self.horizontal = self.horizontal.saturating_add(8).min(self.max_pan);
+                return;
+            }
+            _ => return,
+        };
+        let row = row.clamp(top, bottom);
+        if row != self.scroll {
+            self.scroll = row;
+            if !self.in_content {
+                self.selected = self.top_file();
+            }
         }
     }
 
@@ -326,18 +379,26 @@ impl DiffView {
         }
         let single_width = area.width.saturating_sub(GUTTER);
         let split_width = left.width.min(right.width).saturating_sub(GUTTER);
-        self.max_pan = self
-            .widest_single
-            .saturating_sub(single_width)
-            .max(self.widest_split.saturating_sub(split_width));
+        self.max_pan = if self.in_content {
+            let file = &self.files[self.selected];
+            match file.status {
+                FileStatus::Added => 0,
+                _ if split_columns(file) => file.width.saturating_sub(split_width),
+                _ => file.width.saturating_sub(single_width),
+            }
+        } else {
+            self.widest_single
+                .saturating_sub(single_width)
+                .max(self.widest_split.saturating_sub(split_width))
+        };
         self.horizontal = self.horizontal.min(self.max_pan);
-        self.page = usize::from(body.height.saturating_sub(2).max(1));
-        self.bottom = self.rows.saturating_sub(body.height.into());
-        self.scroll = self.scroll.min(self.bottom);
+        self.height = body.height.into();
+        let (top, bottom) = self.scroll_bounds();
+        self.scroll = self.scroll.clamp(top, bottom);
         if let Some(&FileLayout { start, .. }) = self.layouts.get(self.selected)
             && start >= self.scroll + usize::from(body.height) - 1
         {
-            self.scroll = start.min(self.bottom);
+            self.scroll = start.min(bottom);
         }
         if self.is_empty() {
             let message = self.empty_status(usize::MAX);
@@ -379,7 +440,11 @@ impl DiffView {
             }
             // A wide modified file should not pan a shorter single-column file out of view.
             let width = if split { split_width } else { single_width };
-            let offset = self.horizontal.min(file.width.saturating_sub(width));
+            let offset = if self.in_content && index != self.selected {
+                0
+            } else {
+                self.horizontal.min(file.width.saturating_sub(width))
+            };
             for (row, line) in file.rows[skip..].iter().zip(&mut lines) {
                 match row {
                     Row::Note(note) => {
@@ -433,7 +498,8 @@ impl DiffView {
         if self.skipped > 0 && n > 0 {
             summary.push_str(&format!(" · {} skipped", self.skipped));
         }
-        if let Some(percent) = (self.scroll * 100).checked_div(self.bottom)
+        let (top, bottom) = self.scroll_bounds();
+        if let Some(percent) = ((self.scroll - top) * 100).checked_div(bottom - top)
             && keys.width as usize >= summary.len() + 66
         {
             summary = format!("{percent}% · {summary}");
@@ -450,20 +516,20 @@ impl DiffView {
             return;
         }
         let footer = if n == 0 {
-            " Tab chat".to_owned()
+            " Tab chat"
+        } else if self.in_content {
+            match hints.width {
+                31.. if self.max_pan > 0 => " ↑↓ scroll · ←→ pan · Esc files",
+                22.. => " ↑↓ scroll · Esc files",
+                _ => " ↑↓ · Esc files",
+            }
         } else {
-            let action = if self.collapsed.contains(&self.files[self.selected].path) {
-                "expand"
-            } else {
-                "fold"
-            };
-            let extra = match hints.width {
-                56.. if self.max_pan > 0 => " · ↑↓ scroll · ←→ pan · Tab chat",
-                46.. => " · ↑↓ scroll · Tab chat",
-                35.. => " · Tab chat",
-                _ => "",
-            };
-            format!(" [ ] file · Enter {action}{extra}")
+            match hints.width {
+                52.. => " ↑↓ file · ← fold · → expand · Enter view · Esc chat",
+                41.. => " ↑↓ file · ← fold · → expand · Enter view",
+                31.. => " ↑↓ file · ←→ fold · Enter view",
+                _ => " ↑↓ file · Enter view",
+            }
         };
         frame.render_widget(footer.fg(color), hints);
     }
@@ -595,19 +661,24 @@ mod tests {
     }
 
     #[test]
-    fn brackets_wrap_and_enter_toggles_only_the_selected_file() {
+    fn arrows_navigate_and_fold_only_the_selected_file() {
         let mut view = DiffView {
             focused: true,
             ..Default::default()
         };
         view.update(Ok(report(&[("a", 2), ("b", 3), ("c", 1)])));
-        render(&mut view, 14);
+        assert!(render(&mut view, 14).last().unwrap().contains("↑↓ file"));
         view.handle(KeyCode::Char('['));
-        assert_eq!(view.selected, 2);
-        view.handle(KeyCode::Char(']'));
         assert_eq!(view.selected, 0);
         view.handle(KeyCode::Char(']'));
-        view.handle(KeyCode::Enter);
+        assert_eq!(view.selected, 0);
+        view.handle(KeyCode::Up);
+        assert_eq!(view.selected, 2);
+        view.handle(KeyCode::Down);
+        assert_eq!(view.selected, 0);
+        view.handle(KeyCode::Down);
+        view.handle(KeyCode::Left);
+        view.handle(KeyCode::Left);
         let screen = render(&mut view, 14);
         assert!(
             screen
@@ -619,11 +690,65 @@ mod tests {
         assert!(screen.iter().any(|s| s.contains("a code")));
         assert!(!screen.iter().any(|s| s.contains("b code")));
         assert!(screen.iter().any(|s| s.contains("c code")));
-        view.handle(KeyCode::Char(']'));
-        view.handle(KeyCode::Char('['));
+        view.handle(KeyCode::Down);
+        view.handle(KeyCode::Up);
         assert!(view.collapsed.contains(&PathBuf::from("b")));
-        view.handle(KeyCode::Enter);
+        view.handle(KeyCode::Right);
+        view.handle(KeyCode::Right);
         assert!(render(&mut view, 14).iter().any(|s| s.contains("b code")));
+        assert!(!view.in_content);
+    }
+
+    #[test]
+    fn collapsed_headers_are_selectable_without_scrolling() {
+        let mut view = DiffView::default();
+        view.toggle_focus();
+        view.update(Ok(report(&[("a", 88), ("b", 86)])));
+        for key in [KeyCode::Left, KeyCode::Down, KeyCode::Left, KeyCode::Up] {
+            view.handle(key);
+            render(&mut view, 10);
+        }
+        assert!(render(&mut view, 10)[1].contains("❯▸ Added  a"));
+        view.handle(KeyCode::Down);
+        assert!(render(&mut view, 10)[2].contains("❯▸ Added  b"));
+        view.handle(KeyCode::Enter);
+        assert!(render(&mut view, 10)[1].contains("❯▾ Added  b"));
+        view.toggle_focus();
+        view.toggle_focus();
+        view.handle(KeyCode::Up);
+        assert!(render(&mut view, 10)[1].contains("❯▸ Added  a"));
+    }
+
+    #[test]
+    fn enter_opens_collapsed_file_and_scroll_stays_within_it_until_escape() {
+        let mut view = DiffView::default();
+        view.toggle_focus();
+        view.update(Ok(report(&[("a", 10), ("b", 12), ("c", 10)])));
+        render(&mut view, 8);
+        view.handle(KeyCode::Down);
+        view.handle(KeyCode::Left);
+        view.handle(KeyCode::Enter);
+        let screen = render(&mut view, 8);
+        assert!(screen[1].contains("❯▾ Added  b"));
+        assert!(screen.last().unwrap().contains("Esc files"));
+        view.handle(KeyCode::Up);
+        assert!(render(&mut view, 8)[2].contains("1  b code"));
+        view.handle(KeyCode::Down);
+        assert!(render(&mut view, 8)[2].contains("2  b code"));
+        view.handle(KeyCode::PageDown);
+        assert!(render(&mut view, 8)[2].contains("6  b code"));
+        view.handle(KeyCode::End);
+        view.handle(KeyCode::Down);
+        view.handle(KeyCode::Enter);
+        assert!(render(&mut view, 8)[6].contains("12  b code"));
+        view.handle(KeyCode::Home);
+        assert!(render(&mut view, 8)[2].contains("1  b code"));
+        view.handle(KeyCode::Esc);
+        assert!(view.focused && !view.in_content);
+        view.handle(KeyCode::Down);
+        assert_eq!(view.selected, 2);
+        view.handle(KeyCode::Esc);
+        assert!(!view.focused);
     }
 
     #[test]
@@ -631,14 +756,16 @@ mod tests {
         let mut view = DiffView::default();
         view.update(Ok(report(&[("b", 30), ("c", 15), ("d", 2)])));
         render(&mut view, 10);
-        view.handle(KeyCode::Char(']'));
+        view.handle(KeyCode::Down);
         assert!(render(&mut view, 10)[1].contains("❯▾ Added  c"));
+        view.handle(KeyCode::Enter);
         view.handle(KeyCode::Down);
         view.update(Ok(report(&[("a", 1), ("b", 3), ("c", 18), ("d", 2)])));
         let screen = render(&mut view, 10);
         assert!(screen[1].contains("❯▾ Added  c"));
         assert!(screen[2].contains("2  c code"));
-        view.handle(KeyCode::Enter);
+        view.handle(KeyCode::Esc);
+        view.handle(KeyCode::Left);
         view.update(Ok(report(&[("b", 30), ("c", 20), ("d", 2)])));
         let screen = render(&mut view, 14);
         assert!(screen.iter().any(|s| s.contains("❯▸ Added  c")));
@@ -648,7 +775,9 @@ mod tests {
                 .iter()
                 .any(|s| s.contains("❯▸ Added  c"))
         );
+        view.handle(KeyCode::Enter);
         view.update(Ok(report(&[("b", 30), ("d", 2)])));
+        assert!(!view.in_content);
         assert!(
             render(&mut view, 7)
                 .iter()
@@ -656,7 +785,13 @@ mod tests {
         );
         assert!(view.collapsed.is_empty());
         view.update(Ok(report(&[])));
-        for key in [KeyCode::Char('['), KeyCode::Char(']'), KeyCode::Enter] {
+        for key in [
+            KeyCode::Up,
+            KeyCode::Down,
+            KeyCode::Left,
+            KeyCode::Right,
+            KeyCode::Enter,
+        ] {
             view.handle(key);
         }
         assert!(render(&mut view, 7)[3].contains("No changes this session"));
@@ -684,6 +819,7 @@ mod tests {
         assert!(screen[3].starts_with("    新 增 e\u{301}nd"));
         assert!(screen[4].starts_with(" 2  doc.md code"));
         assert_eq!(view.max_pan, 0);
+        view.handle(KeyCode::Enter);
         view.handle(KeyCode::Down);
         view.update(Ok(make_report()));
         assert_eq!(render(&mut view, 7)[2], screen[3]);
