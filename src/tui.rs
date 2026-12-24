@@ -1,9 +1,10 @@
+use std::collections::VecDeque;
 use std::io::stdout;
 use std::mem;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use codex_core_api::{CodexThread, Op, SessionConfiguredEvent};
+use codex_app_server_protocol::RequestId;
 use crossterm::event::{
     DisableBracketedPaste, EnableBracketedPaste, Event, EventStream, KeyCode, KeyEventKind,
     KeyModifiers,
@@ -19,16 +20,47 @@ use ratatui::{
 };
 use unicode_segmentation::UnicodeSegmentation;
 
-use crate::{Update, next_update, start_turn};
+use crate::{
+    Session, Update,
+    prompt::{Prompt, Reply},
+};
 
 mod diff_view;
 use diff_view::DiffView;
 
-pub async fn run(thread: &CodexThread, session: &SessionConfiguredEvent) -> Result<()> {
+// Single-prompt mode normally uses echoed terminal input. Keep secrets off screen.
+pub fn read_hidden_line() -> Result<String> {
+    use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
+
+    enable_raw_mode()?;
+    let result = (|| {
+        let mut line = Draft::default();
+        loop {
+            if let Event::Key(key) = crossterm::event::read()? {
+                if key.kind == KeyEventKind::Release {
+                    continue;
+                }
+                match key.code {
+                    KeyCode::Enter => return Ok(line.text),
+                    KeyCode::Esc => return Ok(String::new()),
+                    KeyCode::Char('c' | 'd') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                        anyhow::bail!("Input cancelled.")
+                    }
+                    _ => line.edit(key),
+                }
+            }
+        }
+    })();
+    disable_raw_mode()?;
+    eprintln!();
+    result
+}
+
+pub async fn run(session: &mut Session) -> Result<()> {
     let result = async {
         let mut terminal = ratatui::try_init()?;
         execute!(stdout(), EnableBracketedPaste)?;
-        chat_loop(&mut terminal, thread, session).await
+        chat_loop(&mut terminal, session).await
     }
     .await;
     let paste = execute!(stdout(), DisableBracketedPaste);
@@ -39,29 +71,34 @@ pub async fn run(thread: &CodexThread, session: &SessionConfiguredEvent) -> Resu
     Ok(())
 }
 
-async fn chat_loop(
-    terminal: &mut DefaultTerminal,
-    thread: &CodexThread,
-    session: &SessionConfiguredEvent,
-) -> Result<()> {
+async fn chat_loop(terminal: &mut DefaultTerminal, session: &mut Session) -> Result<()> {
     let mut events = EventStream::new();
     let mut chat = Chat::default();
     let mut changes = std::pin::pin!(crate::diff::watch(session.cwd.to_path_buf()));
     let mut animation = tokio::time::interval(Duration::from_millis(350));
     animation.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
-        terminal.draw(|frame| chat.draw(frame, &session.model))?;
+        terminal.draw(|frame| chat.draw(frame, &session.description))?;
         tokio::select! {
             event = events.next() => match chat.handle(event.context("Terminal input closed")??) {
                 Action::Quit => return Ok(()),
                 Action::Cancel => {
-                    thread.submit(Op::Interrupt).await?;
-                    chat.status = "Stopping…".into();
+                    if let Some(id) = &chat.turn_id {
+                        match session.interrupt(id).await {
+                            Ok(()) => chat.status = "Stopping…".into(),
+                            Err(error) => chat.error(error),
+                        }
+                    }
                 }
                 Action::Send => {
-                    match start_turn(thread, chat.draft.text.clone()).await {
+                    match session.start_turn(chat.draft.text.clone()).await {
                         Ok(id) => chat.started(id),
                         Err(error) => chat.error(error),
+                    }
+                }
+                Action::Respond(id, response) => {
+                    if let Err(error) = session.respond(id, response).await {
+                        chat.error(error);
                     }
                 }
                 Action::None => {}
@@ -70,7 +107,7 @@ async fn chat_loop(
                 chat.tick = (chat.tick + 1) % WORKING.len();
             }
             Some(result) = changes.next() => chat.diff.update(result),
-            update = next_update(thread, chat.turn_id.as_deref()) => chat.update(update?),
+            update = session.next_update(chat.turn_id.as_deref()) => chat.update(update?),
         }
     }
 }
@@ -111,6 +148,9 @@ struct Chat {
     messages: Vec<(Role, String)>,
     tick: usize,
     draft: Draft,
+    prompts: VecDeque<Prompt>,
+    reply: Draft,
+    review_scroll: u16,
     turn_id: Option<String>,
     item_id: String,
     partial: String,
@@ -124,12 +164,16 @@ struct Chat {
 enum Action {
     None,
     Send,
+    Respond(RequestId, Reply),
     Cancel,
     Quit,
 }
 
 impl Chat {
     fn handle(&mut self, event: Event) -> Action {
+        if !self.prompts.is_empty() {
+            return self.handle_prompt(event);
+        }
         match event {
             Event::Paste(text) if !self.diff.focused => self
                 .draft
@@ -151,29 +195,53 @@ impl Chat {
                     {
                         return Action::Send;
                     }
-                    KeyCode::Char('j') if ctrl => self.draft.insert("\n"),
-                    KeyCode::Char('u') if ctrl => self.draft = Draft::default(),
-                    KeyCode::Char(c) if !ctrl && !key.modifiers.contains(KeyModifiers::ALT) => {
-                        self.draft.insert(c.encode_utf8(&mut [0; 4]));
-                    }
-                    KeyCode::Left => self.draft.cursor = self.draft.previous(),
-                    KeyCode::Right => self.draft.cursor = self.draft.next(),
-                    KeyCode::Home => self.draft.cursor = 0,
-                    KeyCode::End => self.draft.cursor = self.draft.text.len(),
-                    KeyCode::Backspace => {
-                        let start = self.draft.previous();
-                        self.draft.text.drain(start..self.draft.cursor);
-                        self.draft.cursor = start;
-                    }
-                    KeyCode::Delete => {
-                        self.draft.text.drain(self.draft.cursor..self.draft.next());
-                    }
-                    _ => {}
+                    _ => self.draft.edit(key),
                 }
             }
             _ => {}
         }
         Action::None
+    }
+
+    fn reset_reply(&mut self) {
+        self.reply = Draft::default();
+        self.review_scroll = 0;
+    }
+
+    fn handle_prompt(&mut self, event: Event) -> Action {
+        let key = match event {
+            Event::Paste(text) => {
+                self.reply.insert(&text);
+                return Action::None;
+            }
+            Event::Key(key) if key.kind == KeyEventKind::Press => key,
+            _ => return Action::None,
+        };
+        let prompt = self.prompts.front_mut().unwrap();
+        let response = match key.code {
+            KeyCode::Char('c' | 'd') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                return Action::Quit;
+            }
+            KeyCode::Esc => Some(prompt.decline.clone()),
+            KeyCode::Enter => prompt.answer(&self.reply.text),
+            KeyCode::PageUp => {
+                self.review_scroll = self.review_scroll.saturating_sub(self.page);
+                return Action::None;
+            }
+            KeyCode::PageDown => {
+                self.review_scroll = self.review_scroll.saturating_add(self.page);
+                return Action::None;
+            }
+            _ => {
+                self.reply.edit(key);
+                return Action::None;
+            }
+        };
+        self.reset_reply();
+        match response {
+            Some(response) => Action::Respond(self.prompts.pop_front().unwrap().id, response),
+            None => Action::None,
+        }
     }
 
     fn started(&mut self, id: String) {
@@ -200,6 +268,13 @@ impl Chat {
                 self.status.clear();
             }
             Update::Status(message) => self.status = message,
+            Update::Prompt(prompt) => self.prompts.push_back(prompt),
+            Update::Resolved(id) => {
+                if self.prompts.front().is_some_and(|p| p.id == id) {
+                    self.reset_reply();
+                }
+                self.prompts.retain(|p| p.id != id);
+            }
             Update::Finished(result) => {
                 self.turn_id = None;
                 self.partial.clear();
@@ -220,6 +295,46 @@ impl Chat {
         let area = frame.area().inner(Margin::new(1, 0));
         if area.width < 4 || area.height < 7 {
             frame.render_widget("Resize terminal", area);
+            return;
+        }
+        if let Some(prompt) = self.prompts.front() {
+            let [title, details, hint, input, keys] = Layout::vertical([
+                Constraint::Length(2),
+                Constraint::Min(1),
+                Constraint::Length(1),
+                Constraint::Length(2),
+                Constraint::Length(1),
+            ])
+            .areas(area);
+            frame.render_widget("Codex request".yellow().bold(), title);
+            let body = Paragraph::new(
+                prompt
+                    .details
+                    .lines()
+                    .map(|s| Line::from(plain_text(s)))
+                    .collect::<Vec<_>>(),
+            )
+            .wrap(Wrap { trim: false });
+            self.page = details.height.saturating_sub(1).max(1);
+            let bottom = body.line_count(area.width).min(u16::MAX as usize) as u16;
+            self.review_scroll = self
+                .review_scroll
+                .min(bottom.saturating_sub(details.height));
+            frame.render_widget(body.scroll((self.review_scroll, 0)), details);
+            frame.render_widget(prompt.hint.yellow(), hint);
+            let (draft, cursor) = self.reply.layout(input.width, input.height);
+            if prompt.secret {
+                frame.render_widget("•".repeat(self.reply.text.chars().count()), input);
+            } else {
+                frame.render_widget(draft.cyan(), input);
+                frame.set_cursor_position(Position::new(input.x + cursor.x, input.y + cursor.y));
+            }
+            draw_bar(
+                frame,
+                keys,
+                "Enter reply · Esc decline",
+                "PgUp/PgDn scroll".into(),
+            );
             return;
         }
         let area = if !self.diff.focused && self.diff.is_empty() {
@@ -254,7 +369,7 @@ impl Chat {
         ])
         .areas(area);
 
-        let details = Line::from(vec![plain_text(model), " · read-only".into()]);
+        let details = Line::from(plain_text(model));
         draw_bar(frame, header, "TurtleShell", details);
 
         let rules = Block::default()
@@ -386,6 +501,30 @@ struct Draft {
 }
 
 impl Draft {
+    fn edit(&mut self, key: crossterm::event::KeyEvent) {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        match key.code {
+            KeyCode::Char('j') if ctrl => self.insert("\n"),
+            KeyCode::Char('u') if ctrl => *self = Draft::default(),
+            KeyCode::Char(c) if !ctrl && !key.modifiers.contains(KeyModifiers::ALT) => {
+                self.insert(c.encode_utf8(&mut [0; 4]));
+            }
+            KeyCode::Left => self.cursor = self.previous(),
+            KeyCode::Right => self.cursor = self.next(),
+            KeyCode::Home => self.cursor = 0,
+            KeyCode::End => self.cursor = self.text.len(),
+            KeyCode::Backspace => {
+                let start = self.previous();
+                self.text.drain(start..self.cursor);
+                self.cursor = start;
+            }
+            KeyCode::Delete => {
+                self.text.drain(self.cursor..self.next());
+            }
+            _ => {}
+        }
+    }
+
     fn insert(&mut self, text: &str) {
         self.text.insert_str(self.cursor, text);
         self.cursor += text.len();
@@ -454,6 +593,47 @@ mod tests {
 
     fn key(code: KeyCode) -> Event {
         Event::Key(KeyEvent::new(code, KeyModifiers::NONE))
+    }
+
+    #[test]
+    fn queued_requests_use_separate_input_and_preserve_the_chat_draft() {
+        use serde_json::json;
+        let mut chat = Chat::default();
+        chat.started("turn1".into());
+        chat.draft.insert("follow-up");
+        for id in 1..=3 {
+            let request = serde_json::from_value(json!({
+                "method":"item/commandExecution/requestApproval", "id":id,
+                "params":{"command":format!("echo {id}"),"threadId":"thread",
+                "turnId":"turn1","itemId":"item","startedAtMs":0}
+            }))
+            .unwrap();
+            chat.update(Update::Prompt(
+                Prompt::new(request, &Default::default()).unwrap(),
+            ));
+        }
+        assert!(render(&mut chat, 60, 14).join("\n").contains("echo 1"));
+        chat.handle(key(KeyCode::Char('y')));
+        chat.update(Update::Resolved(RequestId::Integer(1)));
+        assert!(chat.reply.text.is_empty());
+        assert_eq!(
+            chat.handle(key(KeyCode::Esc)),
+            Action::Respond(
+                RequestId::Integer(2),
+                Reply::Send(json!({"decision":"decline"}))
+            )
+        );
+        chat.handle(key(KeyCode::Char('y')));
+        assert_eq!(
+            chat.handle(key(KeyCode::Enter)),
+            Action::Respond(
+                RequestId::Integer(3),
+                Reply::Send(json!({"decision":"accept"}))
+            )
+        );
+        assert_eq!(chat.draft.text, "follow-up");
+        assert!(chat.prompts.is_empty());
+        assert_eq!(chat.turn_id.as_deref(), Some("turn1"));
     }
 
     #[test]
