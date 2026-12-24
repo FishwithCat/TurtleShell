@@ -14,7 +14,7 @@ use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
 use super::plain_text;
-use crate::diff::{FileDiff, FileStatus, Report, Row};
+use crate::diff::{Compact, FileDiff, FileStatus, Report, Row};
 
 const GUTTER: u16 = 8;
 
@@ -31,6 +31,7 @@ enum Scan {
 struct FileLayout {
     start: usize,
     wrapped: Vec<(usize, usize)>,
+    full: bool,
 }
 
 impl FileLayout {
@@ -94,8 +95,25 @@ impl FileLayout {
         }
     }
 
+    fn compact<'a>(&self, file: &'a FileDiff) -> Option<&'a Compact> {
+        file.compact.as_ref().filter(|_| !self.full)
+    }
+
     fn height(&self, file: &FileDiff) -> usize {
-        self.wrapped.len().max(file.rows.len())
+        self.compact(file)
+            .map_or(self.wrapped.len().max(file.rows.len()), Compact::len)
+    }
+
+    fn width(&self, file: &FileDiff) -> u16 {
+        self.compact(file)
+            .map_or(file.width, |compact| compact.width)
+    }
+
+    fn row<'a>(&self, file: &'a FileDiff, offset: usize) -> &'a Row {
+        match self.compact(file) {
+            Some(compact) => compact.row(&file.rows, offset),
+            None => &file.rows[offset],
+        }
     }
 
     fn source(&self, offset: usize) -> (usize, usize) {
@@ -119,6 +137,7 @@ pub(super) struct DiffView {
     // While viewing one file, remember the list viewport relative to its header.
     // Positive offsets mean the list was scrolled into an inline preview.
     list_offset: Option<isize>,
+    show_all: bool,
     files: Vec<Arc<FileDiff>>,
     expanded: BTreeSet<PathBuf>,
     layouts: Vec<FileLayout>,
@@ -193,6 +212,7 @@ impl DiffView {
                 self.removed = files.iter().map(|file| file.removed).sum();
                 self.added = files.iter().map(|file| file.added).sum();
                 self.files = files;
+                self.show_all &= self.in_content() && self.files[self.selected].compact.is_some();
                 self.reflow();
                 self.scroll = self.files.get(self.selected).map_or(0, |file| {
                     let layout = &self.layouts[self.selected];
@@ -233,6 +253,7 @@ impl DiffView {
             let mut layout = FileLayout {
                 start: self.rows,
                 wrapped: Vec::new(),
+                full: self.show_all && index == self.selected,
             };
             self.rows += 1;
             if self.is_expanded(index) {
@@ -240,7 +261,7 @@ impl DiffView {
                     layout.wrap(file, self.width);
                 } else if split_columns(file) {
                     self.rows += 1; // Session start / Current labels
-                    self.widest_split = self.widest_split.max(file.width);
+                    self.widest_split = self.widest_split.max(layout.width(file));
                 } else {
                     self.widest_single = self.widest_single.max(file.width);
                 }
@@ -275,6 +296,7 @@ impl DiffView {
 
     fn show_list(&mut self) {
         if let Some(offset) = self.list_offset.take() {
+            self.show_all = false;
             self.reflow();
             let layout = &self.layouts[self.selected];
             let last = layout.height(&self.files[self.selected]).saturating_sub(1);
@@ -290,6 +312,20 @@ impl DiffView {
         match code {
             KeyCode::Enter | KeyCode::Esc if self.in_content() => self.show_list(),
             KeyCode::Esc => self.focused = false,
+            KeyCode::Char('a') if self.in_content() => {
+                if let Some(compact) = &self.files[self.selected].compact {
+                    let start = self.layouts[self.selected].start;
+                    let offset = self.scroll.saturating_sub(start);
+                    self.scroll = start
+                        + if self.show_all {
+                            compact.compact_index(offset)
+                        } else {
+                            compact.full_index(offset)
+                        };
+                    self.show_all = !self.show_all;
+                    self.reflow();
+                }
+            }
             _ if self.in_content() => self.handle_scroll(code),
             KeyCode::Up | KeyCode::Down if n > 0 => {
                 self.selected = if code == KeyCode::Down {
@@ -456,7 +492,8 @@ impl DiffView {
                 }
                 continue;
             }
-            if skip > file.rows.len() {
+            let height = layout.height(file);
+            if skip > height {
                 // Only the pinned filename remains as the column labels scroll away.
                 continue;
             }
@@ -469,20 +506,23 @@ impl DiffView {
             }
             // A wide modified file should not pan a shorter single-column file out of view.
             let width = if split { split_width } else { single_width };
-            let offset = self.horizontal.min(file.width.saturating_sub(width));
-            for (row, line) in file.rows[skip..].iter().zip(&mut lines) {
-                match row {
+            let offset = self
+                .horizontal
+                .min(layout.width(file).saturating_sub(width));
+            for (index, line) in (skip..height).zip(&mut lines) {
+                if split {
+                    frame.render_widget("│".dark_gray(), rule.intersection(line));
+                }
+                match layout.row(file, index) {
                     Row::Note(note) => {
-                        frame.render_widget(format!("   {note}").dark_gray(), line);
+                        let area = if split { left.intersection(line) } else { line };
+                        frame.render_widget(format!("   {note}").dark_gray(), area);
                     }
                     Row::Lines {
                         before,
                         after,
                         changed,
                     } => {
-                        if split {
-                            frame.render_widget("│".dark_gray(), rule.intersection(line));
-                        }
                         for (column, value, sign, color) in [
                             (left, before, "-", Color::Red),
                             (right, after, "+", Color::Green),
@@ -537,12 +577,24 @@ impl DiffView {
             hints.width -= summary.width() as u16 + 1;
             frame.render_widget(summary, keys);
         }
+        let mut toggle = "";
         let footer = if !self.focused {
             " Tab files"
         } else if n == 0 {
             " Tab chat"
         } else if self.in_content() {
-            match hints.width {
+            if self.files[self.selected].compact.is_some() {
+                toggle = if self.show_all {
+                    " a diff ·"
+                } else {
+                    " a all ·"
+                };
+                if hints.width < toggle.width() as u16 + 11 {
+                    frame.render_widget(toggle.trim_end_matches(" ·"), hints);
+                    return;
+                }
+            }
+            match hints.width.saturating_sub(toggle.width() as u16) {
                 32.. if self.max_pan > 0 => " ↑↓ scroll · ←→ pan · Enter back",
                 23.. => " ↑↓ scroll · Enter back",
                 _ => " Enter back",
@@ -556,7 +608,7 @@ impl DiffView {
                 _ => " Enter view",
             }
         };
-        frame.render_widget(footer, hints);
+        frame.render_widget(Line::from(vec![toggle.into(), footer.into()]), hints);
     }
 }
 
@@ -648,10 +700,11 @@ mod tests {
                     Arc::new(FileDiff {
                         path: name.into(),
                         status: FileStatus::Added,
+                        compact: None,
                         rows: (0..len)
                             .map(|i| Row::Lines {
                                 before: None,
-                                after: Some((i + 1, format!("{name} code"))),
+                                after: Some((i + 1, format!("{name} code").into())),
                                 changed: true,
                             })
                             .collect(),
@@ -887,7 +940,7 @@ mod tests {
             file.width = text.width() as u16;
             file.rows[0] = Row::Lines {
                 before: None,
-                after: Some((1, text)),
+                after: Some((1, text.into())),
                 changed: true,
             };
             report

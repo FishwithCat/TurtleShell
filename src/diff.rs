@@ -81,16 +81,53 @@ pub struct FileDiff {
     pub path: PathBuf,
     pub status: FileStatus,
     pub rows: Vec<Row>,
+    pub compact: Option<Compact>,
     pub removed: usize,
     pub added: usize,
     pub width: u16,
 }
 
+// Each entry points into the aligned rows. A gap anchors to its first hidden line.
+pub struct Compact {
+    rows: Vec<CompactRow>,
+    pub width: u16,
+}
+
+struct CompactRow {
+    index: usize,
+    gap: bool,
+}
+
+impl Compact {
+    pub fn len(&self) -> usize {
+        self.rows.len()
+    }
+
+    pub fn full_index(&self, offset: usize) -> usize {
+        self.rows[offset.min(self.len() - 1)].index
+    }
+
+    pub fn compact_index(&self, index: usize) -> usize {
+        self.rows
+            .partition_point(|row| row.index <= index)
+            .saturating_sub(1)
+    }
+
+    pub fn row<'a>(&self, rows: &'a [Row], offset: usize) -> &'a Row {
+        let entry = &self.rows[offset];
+        if entry.gap {
+            &Row::Note("⋯")
+        } else {
+            &rows[entry.index]
+        }
+    }
+}
+
 pub enum Row {
     Note(&'static str),
     Lines {
-        before: Option<(usize, String)>,
-        after: Option<(usize, String)>,
+        before: Option<(usize, Arc<str>)>,
+        after: Option<(usize, Arc<str>)>,
         changed: bool,
     },
 }
@@ -107,6 +144,7 @@ impl FileDiff {
                 FileStatus::Modified
             },
             rows: Vec::new(),
+            compact: None,
             removed: 0,
             added: 0,
             width: 0,
@@ -122,42 +160,73 @@ impl FileDiff {
     }
 
     fn compare(&mut self, old: &str, new: &str) {
-        let mut line = |index: usize, text: &str| {
+        const CONTEXT: usize = 3;
+        fn line(index: usize, lines: &[&str], width: &mut u16) -> (usize, Arc<str>) {
+            let text = lines[index];
             let mut value = text.trim_end_matches(['\n', '\r']).replace('\t', "    ");
             if text.ends_with("\r\n") {
                 value.push_str(" ␍");
             } else if !text.ends_with('\n') {
                 value.push_str(" ⏎ missing newline");
             }
-            self.width = self.width.max(value.width().min(u16::MAX as usize) as u16);
-            (index + 1, value)
-        };
+            *width = (*width).max(value.width().min(u16::MAX as usize) as u16);
+            (index + 1, value.into())
+        }
         let diff = TextDiff::configure()
             .timeout(Duration::from_millis(200))
             .diff_lines(old, new);
-        for group in diff.grouped_ops(3) {
-            if !self.rows.is_empty() {
-                self.rows.push(Row::Note("⋯"));
+        let mut compact = Compact {
+            rows: Vec::new(),
+            width: 0,
+        };
+        let mut omitted = false;
+        for (pos, op) in diff.ops().iter().enumerate() {
+            let changed = op.tag() != DiffTag::Equal;
+            let left = op.old_range();
+            let right = op.new_range();
+            let len = left.len().max(right.len());
+            if changed {
+                self.removed += left.len();
+                self.added += right.len();
             }
-            for op in group {
-                let changed = op.tag() != DiffTag::Equal;
-                let left = op.old_range();
-                let right = op.new_range();
-                if changed {
-                    self.removed += left.len();
-                    self.added += right.len();
+            let first = pos == 0;
+            let last = pos + 1 == diff.ops().len();
+            // Pair replacement lines, leaving a blank opposite any extra lines.
+            for i in 0..len {
+                let mut width = 0;
+                let index = self.rows.len();
+                let before =
+                    (i < left.len()).then(|| line(left.start + i, diff.old_slices(), &mut width));
+                // Unchanged lines share their formatted text across both columns.
+                let after = if changed {
+                    (i < right.len()).then(|| line(right.start + i, diff.new_slices(), &mut width))
+                } else {
+                    before
+                        .as_ref()
+                        .map(|(_, text)| (right.start + i + 1, Arc::clone(text)))
+                };
+                self.rows.push(Row::Lines {
+                    before,
+                    after,
+                    changed,
+                });
+                self.width = self.width.max(width);
+                if self.status != FileStatus::Modified {
+                    continue;
                 }
-                // Pair replacement lines, leaving a blank opposite any extra lines.
-                for i in 0..left.len().max(right.len()) {
-                    self.rows.push(Row::Lines {
-                        before: (i < left.len())
-                            .then(|| line(left.start + i, diff.old_slices()[left.start + i])),
-                        after: (i < right.len())
-                            .then(|| line(right.start + i, diff.new_slices()[right.start + i])),
-                        changed,
-                    });
+                if changed || (!first && i < CONTEXT) || (!last && len - i <= CONTEXT) {
+                    compact.rows.push(CompactRow { index, gap: false });
+                    compact.width = compact.width.max(width);
+                } else {
+                    omitted = true;
+                    if !first && !last && i == CONTEXT {
+                        compact.rows.push(CompactRow { index, gap: true });
+                    }
                 }
             }
+        }
+        if omitted && !compact.rows.is_empty() {
+            self.compact = Some(compact);
         }
         if self.rows.is_empty() {
             self.rows.push(Row::Note("Empty file"));
@@ -313,7 +382,7 @@ mod tests {
         let report = session.scan().unwrap();
         assert!(matches!(&report.files[1].rows[0], Row::Lines {
             before: Some((1, old)), after: Some((1, new)), changed: true
-        } if old == "already edited" && new == "third version"));
+        } if old.as_ref() == "already edited" && new.as_ref() == "third version"));
 
         fs::write(root.join("draft"), "already edited\n").unwrap();
         fs::remove_file(root.join(".new")).unwrap();
@@ -355,7 +424,11 @@ mod tests {
                 changed: false
             }
         ));
-        assert!(diff.rows.iter().any(|r| matches!(r, Row::Note("⋯"))));
+        let compact = diff.compact.as_ref().unwrap();
+        assert!(matches!(compact.row(&diff.rows, 6), Row::Note("⋯")));
+        assert_eq!(compact.full_index(7), 9);
+        assert_eq!(compact.compact_index(8), 6);
+        assert_eq!(diff.rows.len(), 13);
         assert!(matches!(
             diff.rows.last(),
             Some(Row::Lines {

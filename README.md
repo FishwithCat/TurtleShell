@@ -48,6 +48,7 @@ Press Tab to focus the list. Use Up and Down to move the `❯` to a file, then p
 | --- | --- | --- |
 | Enter | View the selected file | Return to the list |
 | Esc | Return to chat | Return to the list |
+| `a` | — | Toggle between three lines of context and the full side-by-side file when unchanged lines are hidden |
 | Up / Down | Select the previous or next file, wrapping at either end | Scroll one line within the selected file |
 | Left / Right | Collapse or expand the selected file | Scroll wide modified or deleted files horizontally |
 | Page Up / Page Down | Scroll the diff by one page | Scroll the selected file by one page |

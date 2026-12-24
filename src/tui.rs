@@ -1088,10 +1088,11 @@ mod tests {
                 FileDiff {
                     path: "demo.rs".into(),
                     status: FileStatus::Added,
+                    compact: None,
                     rows: (1..=40)
                         .map(|i| Row::Lines {
                             before: None,
-                            after: Some((i, format!("row {i}"))),
+                            after: Some((i, format!("row {i}").into())),
                             changed: true,
                         })
                         .collect(),
@@ -1300,6 +1301,59 @@ mod tests {
         let screen = render(&mut chat, 80, 24);
         assert!(screen[23].contains("No changes this session"));
         assert!(screen[21].contains("draft!"));
+    }
+
+    #[tokio::test]
+    async fn toggling_context_preserves_the_top_row_and_restores_the_compact_preview() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("demo.rs");
+        let old: String = (1..=60).map(|i| format!("code {i:02}\n")).collect();
+        std::fs::write(&path, &old).unwrap();
+        let mut stream = std::pin::pin!(crate::diff::watch(dir.path().to_owned()));
+        let mut chat = Chat::default();
+        refresh(&mut chat, &mut stream).await;
+        let new = old
+            .replace("code 10", "first edit")
+            .replace("code 40", "second edit");
+        std::fs::write(&path, new).unwrap();
+        refresh(&mut chat, &mut stream).await;
+
+        chat.handle(key(KeyCode::Tab));
+        chat.handle(key(KeyCode::Right));
+        let preview = render(&mut chat, 80, 24);
+        chat.handle(key(KeyCode::Char('a')));
+        assert_eq!(render(&mut chat, 80, 24), preview);
+        chat.handle(key(KeyCode::Enter));
+        let compact = render(&mut chat, 80, 24);
+        let top = usize::from(chat.diff_area.y) + 3;
+        let footer = usize::from(chat.diff_area.bottom()) - 1;
+        assert!(compact[footer].contains("a all"));
+        assert!(compact[top].contains("code 07"));
+        assert!(compact[top + 7].contains('⋯') && compact[top + 7].contains('│'));
+        assert!(compact[top + 8].contains("code 37"));
+
+        chat.handle(key(KeyCode::Char('A')));
+        assert_eq!(render(&mut chat, 80, 24), compact);
+        chat.handle(key(KeyCode::Char('a')));
+        let full = render(&mut chat, 80, 24);
+        assert!(full[footer].contains("a diff"));
+        assert_eq!(full[top..top + 7], compact[top..top + 7]);
+        assert!(full[top + 7].contains("code 14"));
+        assert!(
+            full[top + 3].contains("10 - code 10") && full[top + 3].contains("10 + first edit")
+        );
+        chat.handle(key(KeyCode::Char('a')));
+        assert_eq!(render(&mut chat, 80, 24), compact);
+
+        chat.handle(key(KeyCode::Char('a')));
+        chat.handle(key(KeyCode::Home));
+        assert!(render(&mut chat, 80, 24)[top].contains("code 01"));
+        chat.handle(key(KeyCode::End));
+        assert!(render(&mut chat, 80, 24)[footer - 1].contains("code 60"));
+        chat.handle(key(KeyCode::Esc));
+        assert_eq!(render(&mut chat, 80, 24), preview);
+        chat.handle(key(KeyCode::Enter));
+        assert_eq!(render(&mut chat, 80, 24), compact);
     }
 
     #[tokio::test]
