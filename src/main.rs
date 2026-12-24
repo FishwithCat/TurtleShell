@@ -15,6 +15,7 @@ use codex_core_api::{
     resolve_installation_id,
 };
 
+mod diff;
 mod tui;
 
 #[derive(Parser)]

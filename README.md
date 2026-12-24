@@ -16,15 +16,30 @@ cargo run --locked
 
 Your messages start with a cyan `❯`. The agent’s replies stream beside a green `●`. You can draft a follow-up while the agent works and send it once the turn ends. The agent keeps the conversation in memory until you exit.
 
+## Session diff
+
+The terminal has three panes. Chat sits on the left, **Session start** shows the original lines, and **Current** shows the latest lines on disk. On narrower screens the diff sits below chat. On very small screens, press Tab to switch views.
+
+Save an edit in your editor while chat is open to see it appear in the diff. TurtleShell stays read-only. It checks the current directory about once a second and uses [similar](https://github.com/mitsuhiko/similar) to align changes across both panes. Red `-` lines show removals and green `+` lines show additions. The comparison spans all turns, excludes edits already present at startup, and clears changes you undo.
+
+Changed files stack vertically across both diff panes. Each header shows the file status and line counts. The cyan `❯` marks the selected file. Files start expanded (`▾`). Collapsed files (`▸`) keep their headers and still count toward session totals.
+
 | Key | Action |
 | --- | --- |
-| Enter | Send your message |
+| Tab | Switch focus between chat and the diff |
+| `[` / `]` in the diff | Jump to the previous or next file, wrapping around at either end |
+| Enter in the diff | Collapse or expand the selected file |
+| Enter in chat | Send your message |
 | Ctrl+J | Insert a newline |
-| Left / Right, Home / End | Move the cursor |
+| Left / Right, Home / End | Move the cursor in chat |
 | Ctrl+U | Clear the draft |
-| Page Up / Page Down | Scroll through the conversation |
-| Esc | Cancel the current reply or exit when idle |
+| Page Up / Page Down | Scroll the focused view |
+| Up / Down, Left / Right | Scroll both diff panes vertically or horizontally |
+| Home / End in the diff | Return to the top left or jump to the bottom |
+| Esc | Return to chat from the diff, cancel an active reply in chat, or exit an idle chat |
 | Ctrl+C | Exit at any time |
+
+The snapshot stays in memory and includes untracked files. TurtleShell respects `.gitignore` and `.ignore`, skips `.git` and symlinks, and reports unreadable paths as skipped. Binary files, non-UTF-8 files, files over 50,000 lines, and files beyond the 64 MiB text snapshot budget get a summary. For files over 1 MiB, TurtleShell checks only size and modification time, so restoring their original contents can still leave them listed.
 
 ## Single prompts
 
@@ -45,4 +60,4 @@ After building, you can run `target/debug/turtleshell` directly. Use `-m <MODEL>
 
 ## Development
 
-The entry point and Codex turn handling are in [src/main.rs](src/main.rs). The chat screen and keyboard controls are in [src/tui.rs](src/tui.rs). Run `cargo test --locked` to test both modes. When upgrading Codex Core, review the upstream patches in `Cargo.toml` and update `Cargo.lock`.
+The entry point and Codex turn handling are in [src/main.rs](src/main.rs). The chat screen and keyboard controls are in [src/tui.rs](src/tui.rs). [src/diff.rs](src/diff.rs) tracks session changes and [src/tui/diff_view.rs](src/tui/diff_view.rs) renders them. Run `cargo test --locked` to test both modes. When upgrading Codex Core, review the upstream patches in `Cargo.toml` and update `Cargo.lock`.

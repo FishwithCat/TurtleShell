@@ -12452,14 +12452,19 @@ name = "turtleshell"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "blake3",
  "clap",
  "codex-core",
  "codex-core-api",
  "crossterm",
  "futures-util",
+ "ignore",
  "ratatui",
+ "similar",
+ "tempfile",
  "tokio",
  "unicode-segmentation",
+ "unicode-width 0.2.0",
 ]
 
 [[package]]

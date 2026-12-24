@@ -21,6 +21,9 @@ use unicode_segmentation::UnicodeSegmentation;
 
 use crate::{Update, next_update, start_turn};
 
+mod diff_view;
+use diff_view::DiffView;
+
 pub async fn run(thread: &CodexThread, model: &str) -> Result<()> {
     let result = async {
         let mut terminal = ratatui::try_init()?;
@@ -43,6 +46,7 @@ async fn chat_loop(
 ) -> Result<()> {
     let mut events = EventStream::new();
     let mut chat = Chat::default();
+    let mut changes = std::pin::pin!(crate::diff::watch(std::env::current_dir()?));
     let mut animation = tokio::time::interval(Duration::from_millis(350));
     animation.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
@@ -65,6 +69,7 @@ async fn chat_loop(
             _ = animation.tick(), if chat.waiting() => {
                 chat.tick = (chat.tick + 1) % WORKING.len();
             }
+            Some(result) = changes.next() => chat.diff.update(result),
             update = next_update(thread, chat.turn_id.as_deref()) => chat.update(update?),
         }
     }
@@ -102,6 +107,7 @@ impl Role {
 
 #[derive(Default)]
 struct Chat {
+    diff: DiffView,
     messages: Vec<(Role, String)>,
     tick: usize,
     draft: Draft,
@@ -125,13 +131,15 @@ enum Action {
 impl Chat {
     fn handle(&mut self, event: Event) -> Action {
         match event {
-            Event::Paste(text) => self
+            Event::Paste(text) if !self.diff.focused => self
                 .draft
                 .insert(&text.replace("\r\n", "\n").replace('\r', "\n")),
             Event::Key(key) if key.kind != KeyEventKind::Release => {
                 let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
                 match key.code {
                     KeyCode::Char('c' | 'd') if ctrl => return Action::Quit,
+                    KeyCode::Tab | KeyCode::BackTab => self.diff.focused = !self.diff.focused,
+                    code if self.diff.focused => self.diff.handle(code),
                     KeyCode::Esc if self.turn_id.is_some() => return Action::Cancel,
                     KeyCode::Esc => return Action::Quit,
                     KeyCode::PageUp => self.scroll = self.scroll.saturating_sub(self.page),
@@ -214,6 +222,27 @@ impl Chat {
             frame.render_widget("Resize terminal", area);
             return;
         }
+        let area = if area.width >= 96 {
+            let [chat, divider, diff] = Layout::horizontal([
+                Constraint::Percentage(34),
+                Constraint::Length(2),
+                Constraint::Fill(1),
+            ])
+            .areas(area);
+            frame.render_widget(Block::new().borders(Borders::RIGHT).dark_gray(), divider);
+            self.diff.draw(frame, diff);
+            chat
+        } else if area.height >= 18 && area.width >= 38 {
+            let [chat, diff] =
+                Layout::vertical([Constraint::Percentage(50), Constraint::Fill(1)]).areas(area);
+            self.diff.draw(frame, diff);
+            chat
+        } else if self.diff.focused {
+            self.diff.draw(frame, area);
+            return;
+        } else {
+            area
+        };
         let (draft, cursor) = self.draft.layout(area.width - 2, (area.height - 6).min(3));
         let [header, history, input, keys] = Layout::vertical([
             Constraint::Length(2),
@@ -244,13 +273,17 @@ impl Chat {
         } else {
             frame.render_widget(draft.style(Role::User.style()), editor);
         }
-        frame.set_cursor_position(Position::new(editor.x + cursor.x, editor.y + cursor.y));
+        if !self.diff.focused {
+            frame.set_cursor_position(Position::new(editor.x + cursor.x, editor.y + cursor.y));
+        }
         self.draw_history(frame, history);
 
-        if busy {
-            draw_bar(frame, keys, "Esc cancel", "Ctrl+C exit".into());
+        if self.diff.focused {
+            draw_bar(frame, keys, "Tab chat", "Ctrl+C exit".into());
+        } else if busy {
+            draw_bar(frame, keys, "Tab diff", "Esc cancel".into());
         } else {
-            draw_bar(frame, keys, "Enter send", "Esc exit".into());
+            draw_bar(frame, keys, "Tab diff", "Enter send · Esc exit".into());
         }
     }
 
@@ -514,5 +547,94 @@ mod tests {
         chat.handle(key(KeyCode::PageDown));
         chat.handle(key(KeyCode::PageDown));
         assert_eq!(chat.scroll, chat.bottom);
+    }
+
+    #[tokio::test]
+    async fn session_diff_is_live_and_keeps_both_sides_in_sync() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("demo.rs");
+        std::fs::write(&path, "before   old text that needs horizontal scrolling\n").unwrap();
+        let mut stream = std::pin::pin!(crate::diff::watch(dir.path().to_owned()));
+        let mut chat = Chat::default();
+        chat.draft.insert("keep typing");
+        chat.diff.update(stream.next().await.unwrap());
+        std::fs::write(
+            &path,
+            format!(
+                "after    new text that needs horizontal scrolling\n{}last\n",
+                "more\n".repeat(24)
+            ),
+        )
+        .unwrap();
+        chat.diff.update(
+            tokio::time::timeout(Duration::from_secs(5), stream.next())
+                .await
+                .unwrap()
+                .unwrap(),
+        );
+        let render = |chat: &mut Chat, w, h| {
+            let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+            terminal.draw(|frame| chat.draw(frame, "gpt-5.5")).unwrap();
+            let buffer = terminal.backend().buffer();
+            buffer
+                .content
+                .chunks(w as usize)
+                .map(|row| row.iter().map(|c| c.symbol()).collect::<String>())
+                .collect::<Vec<_>>()
+        };
+        for (width, height) in [(120, 18), (80, 24)] {
+            let screen = render(&mut chat, width, height);
+            assert!(screen.iter().any(|s| s.contains("keep typing")));
+            assert!(
+                screen
+                    .iter()
+                    .any(|s| s.contains("Session start") && s.contains("Current"))
+            );
+            assert!(
+                screen
+                    .iter()
+                    .any(|s| s.contains("1 - before") && s.contains("1 + after"))
+            );
+        }
+        chat.handle(key(KeyCode::Tab));
+        chat.handle(key(KeyCode::Char('x')));
+        assert_eq!(chat.handle(key(KeyCode::Enter)), Action::None);
+        let folded = render(&mut chat, 80, 24);
+        assert!(
+            folded.iter().any(|s| s.contains("❯▸ Modified  demo.rs")
+                && s.contains("+26")
+                && s.contains("-1"))
+        );
+        assert!(
+            !folded
+                .iter()
+                .any(|s| s.contains("before") || s.contains("after"))
+        );
+        assert_eq!(chat.handle(key(KeyCode::Enter)), Action::None);
+        render(&mut chat, 80, 24);
+        chat.handle(key(KeyCode::Right));
+        let screen = render(&mut chat, 80, 24);
+        assert!(
+            screen
+                .iter()
+                .any(|s| s.contains("old text") && s.contains("new text"))
+        );
+        chat.handle(key(KeyCode::Left));
+        chat.handle(key(KeyCode::End));
+        let screen = render(&mut chat, 80, 24);
+        assert!(screen.iter().any(|s| s.contains("Modified  demo.rs")));
+        assert!(screen.iter().any(|s| s.contains("26 + last")));
+        chat.handle(key(KeyCode::Home));
+        assert!(
+            render(&mut chat, 40, 12)
+                .iter()
+                .any(|s| s.contains("before") && s.contains("after"))
+        );
+        assert_eq!(chat.handle(key(KeyCode::Esc)), Action::None);
+        assert_eq!(chat.draft.text, "keep typing");
+        chat.handle(key(KeyCode::Char('[')));
+        chat.handle(key(KeyCode::Char(']')));
+        assert_eq!(chat.draft.text, "keep typing[]");
+        assert_eq!(chat.handle(key(KeyCode::Enter)), Action::Send);
     }
 }
