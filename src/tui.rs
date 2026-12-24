@@ -74,6 +74,9 @@ pub async fn run(session: &mut Session) -> Result<()> {
 async fn chat_loop(terminal: &mut DefaultTerminal, session: &mut Session) -> Result<()> {
     let mut events = EventStream::new();
     let mut chat = Chat::default();
+    if let Some(warning) = crate::session::code_mode_warning() {
+        chat.messages.push((Role::Status, warning));
+    }
     let mut changes = std::pin::pin!(crate::diff::watch(session.cwd.to_path_buf()));
     let mut animation = tokio::time::interval(Duration::from_millis(350));
     animation.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);

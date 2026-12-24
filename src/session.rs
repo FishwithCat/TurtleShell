@@ -18,9 +18,18 @@ use codex_core_api::{
     ThreadStoreConfig, init_state_db,
 };
 use codex_feedback::CodexFeedback;
+use codex_install_context::InstallContext;
 use serde_json::json;
 
 use crate::prompt::{Prompt, Reply};
+
+pub fn code_mode_warning() -> Option<String> {
+    let host = InstallContext::current().code_mode_host_program();
+    (!host.is_file()).then(|| format!(
+        "Code mode tools are unavailable. Missing {}. From the TurtleShell repository, run `cargo install --path . --locked` or `cargo build --locked --bins` for a local build.",
+        host.display()
+    ))
+}
 
 pub enum Update {
     Delta { item_id: String, text: String },

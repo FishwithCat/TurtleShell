@@ -4,10 +4,15 @@ version = "0.1.0"
 edition = "2024"
 license = "MIT"
 publish = false
+default-run = "tsh"
 
 [[bin]]
 name = "tsh"
 path = "src/main.rs"
+
+[[bin]]
+name = "codex-code-mode-host"
+path = "src/code_mode_host.rs"
 
 [dependencies]
 anyhow = "1"
@@ -16,10 +21,12 @@ clap = { version = "4", features = ["derive"] }
 # OpenAI Codex rust-v0.178.0
 codex-app-server-client = { git = "https://github.com/openai/codex.git", rev = "1009efd55b938f3e7c7e04d2ca19e4e54b2d389d" }
 codex-app-server-protocol = { git = "https://github.com/openai/codex.git", rev = "1009efd55b938f3e7c7e04d2ca19e4e54b2d389d" }
+codex-code-mode-host = { git = "https://github.com/openai/codex.git", rev = "1009efd55b938f3e7c7e04d2ca19e4e54b2d389d" }
 codex-config = { git = "https://github.com/openai/codex.git", rev = "1009efd55b938f3e7c7e04d2ca19e4e54b2d389d" }
 codex-core = { git = "https://github.com/openai/codex.git", rev = "1009efd55b938f3e7c7e04d2ca19e4e54b2d389d" }
 codex-core-api = { git = "https://github.com/openai/codex.git", rev = "1009efd55b938f3e7c7e04d2ca19e4e54b2d389d" }
 codex-feedback = { git = "https://github.com/openai/codex.git", rev = "1009efd55b938f3e7c7e04d2ca19e4e54b2d389d" }
+codex-install-context = { git = "https://github.com/openai/codex.git", rev = "1009efd55b938f3e7c7e04d2ca19e4e54b2d389d" }
 crossterm = { version = "0.28", features = ["event-stream"] }
 futures-util = "0.3"
 ignore = "0.4"
@@ -31,6 +38,7 @@ unicode-segmentation = "1"
 unicode-width = "0.2"
 
 [dev-dependencies]
+codex-code-mode = { git = "https://github.com/openai/codex.git", rev = "1009efd55b938f3e7c7e04d2ca19e4e54b2d389d" }
 tempfile = "3"
 
 [profile.dev]

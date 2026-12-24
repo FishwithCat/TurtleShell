@@ -77,6 +77,9 @@ async fn run(paths: Arg0DispatchPaths) -> Result<()> {
 }
 
 async fn run_turn(session: &mut Session, prompt: String, interactive: bool) -> Result<String> {
+    if let Some(warning) = session::code_mode_warning() {
+        eprintln!("Warning: {warning}");
+    }
     let turn_id = session.start_turn(prompt).await?;
     loop {
         match session.next_update(Some(&turn_id)).await? {

@@ -8,11 +8,13 @@ Build with Rust 1.99.1 and Cargo. The first build downloads dependencies from Gi
 
 TurtleShell uses your local Codex configuration and credentials. If you haven't signed in, run `codex login` or set the `CODEX_API_KEY` environment variable. TurtleShell embeds the [Codex 0.178.0 app server](https://github.com/openai/codex/tree/rust-v0.178.0/codex-rs/app-server-client) in the `tsh` process.
 
-Install `tsh` from the TurtleShell repository. Make sure Cargo’s binary directory (usually `~/.cargo/bin`) is on your `PATH`.
+Install both binaries from the TurtleShell repository. Make sure Cargo’s binary directory (usually `~/.cargo/bin`) is on your `PATH`.
 
 ```sh
 cargo install --path . --locked
 ```
+
+Keep `codex-code-mode-host` beside `tsh`. Some models use this helper for every tool call, including reading files. If you installed only `tsh`, rerun the install command above and restart TurtleShell.
 
 Start a chat from the directory you want to work in. Both the agent and the session diff use the directory where you launch `tsh`, even inside a project subdirectory.
 
@@ -77,6 +79,6 @@ TurtleShell uses the tools offered by the embedded Codex server for your model, 
 
 ## Development
 
-Run `cargo run --locked` from the repository to start a chat without installing. After `cargo build --locked`, you can also run `target/debug/tsh` directly.
+Run `cargo build --locked --bins` from the repository, then start `target/debug/tsh`. After this first build, `cargo run --locked` also starts a chat. Cargo only builds the selected binary with `cargo run`, so rebuild both binaries after cleaning the target directory or upgrading Codex. The first build downloads the sandbox-enabled V8 archive and bindings from the Codex GitHub release configured in [.cargo/config.toml](.cargo/config.toml).
 
 The entry point is [src/main.rs](src/main.rs). [src/session.rs](src/session.rs) runs the embedded server and [src/prompt.rs](src/prompt.rs) handles tool requests. The chat screen and keyboard controls are in [src/tui.rs](src/tui.rs). [src/diff.rs](src/diff.rs) tracks session changes and [src/tui/diff_view.rs](src/tui/diff_view.rs) renders them. Run `cargo test --locked` to test both modes. When upgrading Codex Core, review the upstream patches in `Cargo.toml` and update `Cargo.lock`.
