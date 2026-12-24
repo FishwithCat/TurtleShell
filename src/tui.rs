@@ -1277,7 +1277,7 @@ mod tests {
         std::fs::write(&path, "").unwrap();
         refresh(&mut chat, &mut stream).await;
         let screen = render(&mut chat, 120, 18).join("\n");
-        assert!(screen.contains("▸ A new.rs") && !screen.contains("Empty file"));
+        assert!(screen.contains("  A new.rs") && !screen.contains("Empty file"));
         assert!(screen.contains("Tab files"));
         assert!(!screen.contains("Session start") && !screen.contains("+0"));
         chat.handle(key(KeyCode::Char('!')));
@@ -1381,9 +1381,9 @@ mod tests {
         let header = usize::from(chat.diff_area.y);
         let keys = usize::from(chat.diff_area.bottom()) - 1;
         assert!(list[header].contains("+2") && list[header].contains("-2"));
-        assert!(list[header + 1].contains("▸ A a"));
-        assert!(list[header + 2].contains("▸ M b"));
-        assert!(list[header + 3].contains("▸ U c"));
+        assert!(list[header + 1].contains("❯ A a"));
+        assert!(list[header + 2].contains("  M b"));
+        assert!(list[header + 3].contains("  U c"));
         assert!(
             list[header + 4..keys]
                 .iter()
@@ -1403,7 +1403,7 @@ mod tests {
         let selected = render(&mut chat, 80, 30);
         chat.handle(key(KeyCode::Enter));
         let screen = render(&mut chat, 80, 30);
-        assert!(screen[header + 1].contains("▾ M b"));
+        assert!(screen[header + 1].contains("❯ M b"));
         assert!(
             screen[header + 2].contains("Session start") && screen[header + 2].contains("Current")
         );
@@ -1427,7 +1427,7 @@ mod tests {
         assert!(deleted[header + 2].contains(old) && !deleted[header + 2].contains('│'));
         chat.handle(key(KeyCode::Esc));
         let folded = render(&mut chat, 80, 30);
-        assert!(folded[header + 3].contains("❯▸ U c"));
+        assert!(folded[header + 3].contains("❯ U c"));
         assert!(!folded.iter().any(|s| s.contains("Session start")));
     }
 
@@ -1471,7 +1471,7 @@ mod tests {
         assert!(
             folded
                 .iter()
-                .any(|s| s.contains("❯▸ M demo.rs") && s.contains("+26") && s.contains("-1"))
+                .any(|s| s.contains("❯ M demo.rs") && s.contains("+26") && s.contains("-1"))
         );
         assert!(
             !folded

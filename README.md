@@ -40,9 +40,9 @@ TurtleShell checks the current directory about once a second and uses [similar](
 - **Deleted** files (red `U`) use the full diff width and mark each removed line with a red `-`.
 - **Modified** files (yellow `M`) show the original lines under **Session start** and the latest lines under **Current**. Green `+` marks additions and red `-` marks removals.
 
-The diff opens as a list of changed files. Each file starts collapsed (`▸`) and shows its status and line counts. Source text uses the terminal’s foreground and background colors.
+The diff opens as a list of changed files. Each file starts collapsed and shows its status and line counts. Source text uses the terminal’s foreground and background colors.
 
-Press Tab to focus the list. Use Up and Down to move the `❯` to a file, then press Enter to view just that file. Press Enter again or Esc to return to your place in the list. You can also preview files inline with Right (`▾`) and collapse them with Left.
+Press Tab to focus the list. Use Up and Down to move the `❯` to a file, then press Enter to view just that file. Press Enter again or Esc to return to your place in the list. You can also preview files inline with Right and collapse them with Left.
 
 | Key | File list | File contents |
 | --- | --- | --- |
