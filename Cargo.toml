@@ -1,0 +1,23 @@
+[package]
+name = "turtleshell"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+# OpenAI Codex rust-v0.178.0
+codex-core = { git = "https://github.com/openai/codex.git", rev = "1009efd55b938f3e7c7e04d2ca19e4e54b2d389d" }
+codex-core-api = { git = "https://github.com/openai/codex.git", rev = "1009efd55b938f3e7c7e04d2ca19e4e54b2d389d" }
+
+[profile.dev]
+debug = 0
+
+# Cargo only applies patches from the root manifest. Match Codex's workspace.
+[patch.crates-io]
+sqlx-core = { git = "https://github.com/transact-rs/sqlx", rev = "10462fa4414c6c7f1ed1d39bb31678e3b726878c" }
+sqlx-sqlite = { git = "https://github.com/transact-rs/sqlx", rev = "10462fa4414c6c7f1ed1d39bb31678e3b726878c" }
+tokio-tungstenite = { git = "https://github.com/openai-oss-forks/tokio-tungstenite", rev = "7a920470d62138955446b64220c7609e46ad770e" }
+tungstenite = { git = "https://github.com/openai-oss-forks/tungstenite-rs", rev = "e19950ef7828cb311e6d51a6bedcebf0192e055c" }
