@@ -1,0 +1,189 @@
+//! Codex app-server uses one JSON-RPC message per line, without a jsonrpc field.
+use std::{collections::VecDeque, path::Path, process::Stdio, time::Duration};
+
+use anyhow::{Context, Result, bail, ensure};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, Lines},
+    process::{Child, ChildStdin, ChildStdout, Command},
+    task::JoinHandle,
+    time::timeout,
+};
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum RequestId {
+    Integer(i64),
+    String(String),
+}
+
+pub struct Client {
+    child: Child,
+    input: ChildStdin,
+    output: Lines<BufReader<ChildStdout>>,
+    diagnostics: Option<JoinHandle<String>>,
+    next_id: u64,
+    events: VecDeque<Value>,
+}
+
+impl Client {
+    pub async fn start(cwd: &Path, interactive: bool) -> Result<Self> {
+        let mut command = Command::new("codex");
+        command.args(["app-server", "--listen", "stdio://"]);
+        let api_key = std::env::var("CODEX_API_KEY")
+            .ok()
+            .filter(|s| !s.trim().is_empty());
+        if api_key.is_some() {
+            // The standalone server doesn't enable env-key login. Never put the key in argv.
+            command.args(["-c", r#"cli_auth_credentials_store="ephemeral""#]);
+            command.env_remove("CODEX_API_KEY");
+        }
+        let mut child = command
+            .current_dir(cwd)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .context(
+                "Failed to start codex app-server. Install the Codex CLI and put codex on PATH",
+            )?;
+
+        // Drain stderr separately so server logs can't corrupt the terminal or block stdout.
+        let mut stderr = child.stderr.take().unwrap();
+        let diagnostics = tokio::spawn(async move {
+            let mut tail = VecDeque::new();
+            let mut bytes = [0; 4096];
+            while let Ok(n @ 1..) = stderr.read(&mut bytes).await {
+                tail.extend(&bytes[..n]);
+                tail.drain(..tail.len().saturating_sub(4096));
+            }
+            String::from_utf8_lossy(tail.make_contiguous())
+                .trim()
+                .replace(char::is_control, " ")
+        });
+        let mut client = Self {
+            input: child.stdin.take().unwrap(),
+            output: BufReader::new(child.stdout.take().unwrap()).lines(),
+            child,
+            diagnostics: Some(diagnostics),
+            next_id: 0,
+            events: VecDeque::new(),
+        };
+        client
+            .call(
+                "initialize",
+                json!({
+                    "clientInfo": {"name":"turtleshell","version":env!("CARGO_PKG_VERSION")},
+                    "capabilities": {
+                        "experimentalApi":true, "requiredHumanApproval":interactive,
+                        "mcpServerOpenaiFormElicitation":true
+                    }
+                }),
+            )
+            .await?;
+        client.send(json!({"method":"initialized"})).await?;
+        if let Some(key) = api_key {
+            let config = client
+                .call("config/read", json!({"includeLayers":false}))
+                .await?;
+            ensure!(
+                config["config"]["cli_auth_credentials_store"] == "ephemeral",
+                "Codex did not enable in-memory credentials. Refusing to persist CODEX_API_KEY"
+            );
+            client
+                .call(
+                    "account/login/start",
+                    json!({"type":"apiKey","apiKey":key.trim()}),
+                )
+                .await?;
+        }
+        Ok(client)
+    }
+
+    pub async fn send(&mut self, message: Value) -> Result<()> {
+        let mut line = serde_json::to_vec(&message)?;
+        line.push(b'\n');
+        self.input
+            .write_all(&line)
+            .await
+            .context("Failed to write to codex app-server")
+    }
+
+    async fn read(&mut self) -> Result<Value> {
+        // next_line preserves partially read messages if tokio::select! cancels this read.
+        let Some(line) = self.output.next_line().await? else {
+            let diagnostics = self
+                .diagnostics
+                .take()
+                .context("Codex app-server disconnected")?;
+            let detail = timeout(Duration::from_secs(1), diagnostics)
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .unwrap_or_default();
+            bail!("Codex app-server closed its output. {detail}");
+        };
+        serde_json::from_str(&line).context("Invalid JSON from codex app-server")
+    }
+
+    // There is only one outstanding client call. Server requests have an independent
+    // ID space and can arrive (along with notifications) before the matching result.
+    pub async fn call(&mut self, method: &str, params: Value) -> Result<Value> {
+        self.next_id += 1;
+        let id = self.next_id;
+        self.send(json!({"id":id,"method":method,"params":params}))
+            .await?;
+        timeout(Duration::from_secs(60), async {
+            loop {
+                let mut message = self.read().await?;
+                if message["method"].is_string() {
+                    self.events.push_back(message);
+                    continue;
+                }
+                ensure!(
+                    message["id"] == id,
+                    "Unexpected response ID from Codex for {method}"
+                );
+                if let Some(error) = message.get("error") {
+                    bail!(
+                        "Codex {method}: {}",
+                        error["message"].as_str().unwrap_or("unknown error")
+                    );
+                }
+                return message
+                    .get_mut("result")
+                    .map(Value::take)
+                    .with_context(|| format!("Missing Codex {method} result"));
+            }
+        })
+        .await
+        .with_context(|| format!("Timed out waiting for Codex {method}"))?
+    }
+
+    pub async fn next_event(&mut self) -> Result<Value> {
+        if let Some(event) = self.events.pop_front() {
+            return Ok(event);
+        }
+        self.read().await
+    }
+
+    pub async fn shutdown(mut self) -> Result<()> {
+        drop(self.input);
+        // Keep draining the pipe while Codex finishes an active turn on EOF.
+        let exit = async {
+            let mut stdout = self.output.into_inner();
+            let _ = tokio::io::copy(&mut stdout, &mut tokio::io::sink()).await;
+            self.child.wait().await
+        };
+        match timeout(Duration::from_secs(3), exit).await {
+            Ok(status) => {
+                let status = status?;
+                ensure!(status.success(), "codex app-server exited with {status}");
+            }
+            Err(_) => self.child.kill().await?,
+        }
+        Ok(())
+    }
+}

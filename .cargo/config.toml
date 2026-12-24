@@ -1,3 +1,0 @@
-[env]
-# Use the sandbox-enabled V8 archive and matching bindings published by Codex.
-RUSTY_V8_MIRROR = "https://github.com/openai/codex/releases/download/rusty-v8-v{version}/{file}"

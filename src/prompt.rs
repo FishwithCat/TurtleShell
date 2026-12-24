@@ -2,16 +2,18 @@ use std::collections::{HashMap, VecDeque};
 use std::io::{self, Write};
 
 use anyhow::Result;
-use codex_app_server_protocol::{
-    CommandExecutionApprovalDecision, FileUpdateChange, McpServerElicitationRequest, RequestId,
-    ServerRequest, ToolRequestUserInputQuestion, UserVerificationVerifyParams,
-};
 use serde_json::{Value, json};
+
+use crate::rpc::RequestId;
+
+mod request;
+pub use request::FileUpdateChange;
+use request::{Elicitation as Mcp, Question, Request, ServerRequest};
 
 #[derive(Debug, PartialEq, Clone)]
 pub enum Reply {
     Send(Value),
-    Verify(UserVerificationVerifyParams),
+    Verify(Value),
 }
 
 pub struct Prompt {
@@ -26,118 +28,129 @@ pub struct Prompt {
 enum Kind {
     Confirm(Reply),
     Form,
-    Questions(VecDeque<ToolRequestUserInputQuestion>, Value),
+    Questions(VecDeque<Question>, Value),
 }
 
 impl Prompt {
     pub fn new(
-        request: ServerRequest,
+        message: Value,
         patches: &HashMap<(String, String), Vec<FileUpdateChange>>,
     ) -> Option<Self> {
-        use McpServerElicitationRequest as Mcp;
-        use ServerRequest as R;
+        let request: ServerRequest = serde_json::from_value(message).ok()?;
         let mut prompt = Self {
-            id: request.id().clone(),
+            id: request.id,
             details: String::new(),
             hint: "Allow once? [y/N]",
             secret: false,
             decline: Reply::Send(json!({"decision": "decline"})),
             kind: Kind::Confirm(Reply::Send(json!({"decision": "accept"}))),
         };
-        match request {
-            R::CommandExecutionRequestApproval { params, .. } => {
-                if params
-                    .available_decisions
-                    .as_ref()
-                    .is_some_and(|decisions| {
-                        !decisions.contains(&CommandExecutionApprovalDecision::Accept)
-                    })
+        match request.body {
+            Request::Command {
+                kind,
+                available_decisions,
+                command,
+                network_approval_context,
+                cwd,
+                environment_id,
+                additional_permissions,
+                reason,
+            } => {
+                if available_decisions
+                    .is_some_and(|decisions| !decisions.iter().any(|d| d == "accept"))
+                    || (command.is_none() && network_approval_context.is_none())
                 {
                     return None;
                 }
-                if params.command.is_none() && params.network_approval_context.is_none() {
-                    return None;
+                let mut details = match kind.as_deref().unwrap_or("command") {
+                    "command" => "Command",
+                    "humanCommand" => "Human command",
+                    "writeStdin" => "Write to stdin",
+                    _ => return None,
                 }
-                let mut details = format!("{:?}", params.kind);
-                if let Some(cwd) = params.cwd {
+                .to_owned();
+                if let Some(cwd) = cwd {
                     details.push_str(&format!(" in {:?}", cwd.as_str()));
                 }
-                if let Some(environment) = params.environment_id {
+                if let Some(environment) = environment_id {
                     details.push_str(&format!(" ({environment:?})"));
                 }
-                if let Some(command) = params.command {
+                if let Some(command) = command {
                     details.push_str(&format!("\n{command}"));
                 }
-                if let Some(network) = params.network_approval_context {
-                    details.push_str(&format!("\nNetwork {}", json!(network)));
+                if let Some(network) = network_approval_context {
+                    details.push_str(&format!("\nNetwork {}", network));
                 }
-                if let Some(permissions) = params.additional_permissions {
-                    details.push_str(&format!("\nPermissions {}", json!(permissions)));
+                if let Some(permissions) = additional_permissions {
+                    details.push_str(&format!("\nPermissions {}", permissions));
                 }
-                if let Some(reason) = params.reason {
+                if let Some(reason) = reason {
                     details.push_str(&format!("\n{reason}"));
                 }
                 prompt.details = details;
             }
-            R::FileChangeRequestApproval { params, .. } => {
+            Request::FileChange {
+                thread_id,
+                item_id,
+                reason,
+                grant_root,
+            } => {
                 let mut details = "Apply file changes?".to_owned();
-                if let Some(reason) = params.reason {
+                if let Some(reason) = reason {
                     details.push_str(&format!("\n{reason}"));
                 }
-                if let Some(root) = params.grant_root {
+                if let Some(root) = grant_root {
                     details.push_str(&format!("\nRequested write root {root:?}"));
                 }
-                let changes = patches.get(&(params.thread_id, params.item_id))?;
+                let changes = patches.get(&(thread_id, item_id))?;
                 for change in changes {
                     details.push_str(&format!(
-                        "\n{:?} {:?}\n{}",
+                        "\n{} {:?}\n{}",
                         change.kind, change.path, change.diff
                     ));
                 }
                 prompt.details = details;
             }
-            R::PermissionsRequestApproval { params, .. } => {
+            Request::Permissions {
+                cwd,
+                reason,
+                permissions,
+                environment_id,
+            } => {
                 prompt.hint = "Grant for this turn? [y/N]";
                 prompt.details = format!(
                     "Permissions in {:?}\n{}\n{:#}",
-                    params.cwd.as_str(),
-                    params.reason.unwrap_or_default(),
-                    json!(params.permissions)
+                    cwd.as_str(),
+                    reason.unwrap_or_default(),
+                    json!(permissions)
                 );
-                if let Some(environment) = params.environment_id {
+                if let Some(environment) = environment_id {
                     prompt
                         .details
                         .push_str(&format!("\nEnvironment {environment:?}"));
                 }
                 prompt.kind = Kind::Confirm(Reply::Send(
-                    json!({"permissions": params.permissions, "scope": "turn"}),
+                    json!({"permissions": permissions, "scope": "turn"}),
                 ));
                 prompt.decline = Reply::Send(json!({"permissions": {}, "scope": "turn"}));
             }
-            R::ToolRequestUserInput { params, .. } => {
+            Request::UserInput { questions } => {
                 prompt.decline = Reply::Send(json!({"answers": {}}));
-                prompt.kind = Kind::Questions(params.questions.into(), json!({}));
+                prompt.kind = Kind::Questions(questions.into(), json!({}));
                 prompt.show_question()?;
             }
-            R::McpServerElicitationRequest { params, .. } => {
+            Request::Elicitation {
+                server_name,
+                request,
+            } => {
                 prompt.decline = Reply::Send(json!({"action": "decline"}));
                 prompt.kind = Kind::Confirm(Reply::Send(json!({"action": "accept"})));
-                let (message, schema, meta) = match params.request {
-                    Mcp::Url { message, url, .. } => {
+                let (message, schema, meta) = match request {
+                    Mcp::Url { message, url } => {
                         prompt.hint = "Completed in browser? [y/N]";
                         (format!("{message}\n{url}"), None, None)
                     }
                     Mcp::Form {
-                        message,
-                        requested_schema,
-                        meta,
-                    } => (message, Some(json!(requested_schema)), meta),
-                    Mcp::OpenAiForm {
-                        message,
-                        requested_schema,
-                        meta,
-                    }
-                    | Mcp::OpenAiElicitationForm {
                         message,
                         requested_schema,
                         meta,
@@ -146,20 +159,17 @@ impl Prompt {
                         title,
                         description,
                         challenge,
-                        ..
                     } => {
                         prompt.hint = "Verify with this device? [y/N]";
                         prompt.decline = Reply::Send(json!({"action":"cancel"}));
                         let message = format!("{title}\n{description}");
-                        prompt.kind = Kind::Confirm(Reply::Verify(UserVerificationVerifyParams {
-                            title,
-                            description,
-                            challenge,
-                        }));
+                        prompt.kind = Kind::Confirm(Reply::Verify(json!({
+                            "title":title, "description":description, "challenge":challenge,
+                        })));
                         (message, None, None)
                     }
                 };
-                prompt.details = format!("MCP server {:?}\n{message}", params.server_name);
+                prompt.details = format!("MCP server {:?}\n{message}", server_name);
                 if let Some(meta) = meta {
                     prompt.details.push_str(&format!("\n{meta:#}"));
                 }
@@ -177,8 +187,6 @@ impl Prompt {
                     }
                 }
             }
-            // Client-supplied dynamic tools, attestation and legacy v1 requests are not advertised.
-            _ => return None,
         }
         Some(prompt)
     }
@@ -275,20 +283,19 @@ impl Prompt {
 mod tests {
     use super::*;
 
-    fn request(method: &str, params: Value) -> ServerRequest {
+    fn request(method: &str, params: Value) -> Value {
         let mut base = json!({"threadId":"t","turnId":"one","itemId":"call","startedAtMs":0});
         base.as_object_mut()
             .unwrap()
             .extend(params.as_object().unwrap().clone());
-        serde_json::from_value(json!({"id": 42, "method":method, "params":base})).unwrap()
+        json!({"id": 42, "method":method, "params":base})
     }
 
-    fn check(req: &ServerRequest, reply: Reply, expected: Value) {
+    fn check(reply: Reply, expected: Value) {
         let Reply::Send(response) = reply else {
             panic!("expected ordinary reply")
         };
         assert_eq!(response, expected);
-        req.response_from_result(response).unwrap();
     }
 
     #[test]
@@ -300,25 +307,46 @@ mod tests {
                 "availableDecisions":["accept", "acceptForSession", "decline"]
             }),
         );
-        let mut prompt = Prompt::new(req.clone(), &HashMap::new()).unwrap();
+        let mut prompt = Prompt::new(req, &HashMap::new()).unwrap();
         assert_eq!(prompt.id, RequestId::Integer(42));
         assert!(prompt.details.contains("cargo test"));
         assert!(prompt.details.contains("Run tests"));
         assert!(prompt.answer("maybe").is_none());
         check(
-            &req,
             prompt.read_response(false).unwrap(),
             json!({"decision":"decline"}),
         );
-        check(
-            &req,
-            prompt.answer("").unwrap(),
-            json!({"decision":"decline"}),
+        check(prompt.answer("").unwrap(), json!({"decision":"decline"}));
+        check(prompt.answer("yes").unwrap(), json!({"decision":"accept"}));
+    }
+
+    #[test]
+    fn refuses_commands_without_a_one_time_approval() {
+        let req = request(
+            "item/commandExecution/requestApproval",
+            json!({
+                "command":"ls", "availableDecisions":["acceptForSession","decline"]
+            }),
         );
-        check(
-            &req,
-            prompt.answer("yes").unwrap(),
-            json!({"decision":"accept"}),
+        assert!(Prompt::new(req, &HashMap::new()).is_none());
+    }
+
+    #[test]
+    fn device_verification_requires_confirmation_and_only_forwards_verification_fields() {
+        let req = request(
+            "mcpServer/elicitation/request",
+            json!({
+                "mode":"openai/userVerification", "serverName":"local", "title":"Confirm",
+                "description":"Review request", "challenge":"AQ", "_meta":{"extra":true}
+            }),
+        );
+        let mut prompt = Prompt::new(req, &HashMap::new()).unwrap();
+        check(prompt.answer("").unwrap(), json!({"action":"cancel"}));
+        assert_eq!(
+            prompt.answer("y"),
+            Some(Reply::Verify(json!({
+                "title":"Confirm","description":"Review request","challenge":"AQ"
+            })))
         );
     }
 
@@ -331,18 +359,14 @@ mod tests {
             ("t".into(), "call".into()),
             vec![FileUpdateChange {
                 path: "src/main.rs".into(),
-                kind: codex_app_server_protocol::PatchChangeKind::Add,
+                kind: json!({"type":"add"}),
                 diff: "fn main() {}".into(),
             }],
         );
-        let mut prompt = Prompt::new(req.clone(), &patches).unwrap();
+        let mut prompt = Prompt::new(req, &patches).unwrap();
         assert!(prompt.details.contains("src/main.rs"));
         assert!(prompt.details.contains("fn main() {}"));
-        check(
-            &req,
-            prompt.answer("y").unwrap(),
-            json!({"decision":"accept"}),
-        );
+        check(prompt.answer("y").unwrap(), json!({"decision":"accept"}));
     }
 
     #[test]
@@ -353,17 +377,15 @@ mod tests {
                 "cwd":"/tmp", "permissions":{"network":{"enabled":true}}
             }),
         );
-        let mut prompt = Prompt::new(req.clone(), &HashMap::new()).unwrap();
+        let mut prompt = Prompt::new(req, &HashMap::new()).unwrap();
         check(
-            &req,
             prompt.answer("n").unwrap(),
             json!({"scope":"turn","permissions":{}}),
         );
         check(
-            &req,
             prompt.answer("y").unwrap(),
             json!({
-                "scope":"turn","permissions":{"network":{"enabled":true},"fileSystem":null}
+                "scope":"turn","permissions":{"network":{"enabled":true}}
             }),
         );
     }
@@ -378,12 +400,11 @@ mod tests {
                 {"id":"b","header":"Key","question":"Which key?","isSecret":true}
             ]}),
         );
-        let mut prompt = Prompt::new(req.clone(), &HashMap::new()).unwrap();
+        let mut prompt = Prompt::new(req, &HashMap::new()).unwrap();
         assert!(prompt.details.contains("1. Rust"));
         assert!(prompt.answer("1").is_none());
         assert!(prompt.secret);
         check(
-            &req,
             prompt.answer("test").unwrap(),
             json!({"answers":{
                 "a":{"answers":["Rust"]},"b":{"answers":["test"]}
@@ -400,15 +421,13 @@ mod tests {
                 "requestedSchema":{"type":"object","properties":{"color":{"type":"string"}}}
             }),
         );
-        let mut prompt = Prompt::new(req.clone(), &HashMap::new()).unwrap();
+        let mut prompt = Prompt::new(req, &HashMap::new()).unwrap();
         check(
-            &req,
             prompt.read_response(false).unwrap(),
             json!({"action":"decline"}),
         );
         assert!(prompt.answer("yes").is_none());
         check(
-            &req,
             prompt.answer(r#"{"color":"red"}"#).unwrap(),
             json!({"action":"accept","content":{"color":"red"}}),
         );

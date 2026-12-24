@@ -2,10 +2,10 @@ use std::io::{self, IsTerminal, Read, Write};
 
 use anyhow::{Context, Result, ensure};
 use clap::Parser;
-use codex_core_api::{Arg0DispatchPaths, arg0_dispatch_or_else};
 
 mod diff;
 mod prompt;
+mod rpc;
 mod session;
 mod tui;
 
@@ -32,10 +32,6 @@ struct Args {
     prompt: Vec<String>,
 }
 
-fn main() -> Result<()> {
-    arg0_dispatch_or_else(run)
-}
-
 fn read_prompt(words: &[String], mut stdin: impl Read) -> Result<String> {
     let mut prompt = words.join(" ");
     if words.is_empty() {
@@ -47,7 +43,8 @@ fn read_prompt(words: &[String], mut stdin: impl Read) -> Result<String> {
     Ok(prompt)
 }
 
-async fn run(paths: Arg0DispatchPaths) -> Result<()> {
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> Result<()> {
     let args = Args::parse();
     let cwd = std::env::current_dir().context("Failed to determine the working directory")?;
     let stdin = io::stdin();
@@ -62,7 +59,7 @@ async fn run(paths: Arg0DispatchPaths) -> Result<()> {
     };
 
     let interactive = prompt.is_none() || (stdin.is_terminal() && io::stderr().is_terminal());
-    let mut session = Session::start(paths, cwd, args.model, interactive).await?;
+    let mut session = Session::start(cwd, args.model, interactive).await?;
     let result = match prompt {
         Some(prompt) => run_turn(&mut session, prompt, interactive).await.map(Some),
         None => tui::run(&mut session).await.map(|()| None),
@@ -77,12 +74,13 @@ async fn run(paths: Arg0DispatchPaths) -> Result<()> {
 }
 
 async fn run_turn(session: &mut Session, prompt: String, interactive: bool) -> Result<String> {
-    if let Some(warning) = session::code_mode_warning() {
-        eprintln!("Warning: {warning}");
-    }
     let turn_id = session.start_turn(prompt).await?;
     loop {
-        match session.next_update(Some(&turn_id)).await? {
+        let event = session.next_event().await?;
+        let Some(update) = session.handle_event(event, Some(&turn_id)).await? else {
+            continue;
+        };
+        match update {
             Update::Finished(result) => return result,
             Update::Prompt(mut prompt) => {
                 let response = prompt.read_response(interactive)?;

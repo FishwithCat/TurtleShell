@@ -10,43 +10,23 @@ default-run = "tsh"
 name = "tsh"
 path = "src/main.rs"
 
-[[bin]]
-name = "codex-code-mode-host"
-path = "src/code_mode_host.rs"
-
 [dependencies]
 anyhow = "1"
 blake3 = "1"
 clap = { version = "4", features = ["derive"] }
-# OpenAI Codex rust-v0.178.0
-codex-app-server-client = { git = "https://github.com/openai/codex.git", rev = "1009efd55b938f3e7c7e04d2ca19e4e54b2d389d" }
-codex-app-server-protocol = { git = "https://github.com/openai/codex.git", rev = "1009efd55b938f3e7c7e04d2ca19e4e54b2d389d" }
-codex-code-mode-host = { git = "https://github.com/openai/codex.git", rev = "1009efd55b938f3e7c7e04d2ca19e4e54b2d389d" }
-codex-config = { git = "https://github.com/openai/codex.git", rev = "1009efd55b938f3e7c7e04d2ca19e4e54b2d389d" }
-codex-core = { git = "https://github.com/openai/codex.git", rev = "1009efd55b938f3e7c7e04d2ca19e4e54b2d389d" }
-codex-core-api = { git = "https://github.com/openai/codex.git", rev = "1009efd55b938f3e7c7e04d2ca19e4e54b2d389d" }
-codex-feedback = { git = "https://github.com/openai/codex.git", rev = "1009efd55b938f3e7c7e04d2ca19e4e54b2d389d" }
-codex-install-context = { git = "https://github.com/openai/codex.git", rev = "1009efd55b938f3e7c7e04d2ca19e4e54b2d389d" }
 crossterm = { version = "0.28", features = ["event-stream"] }
 futures-util = "0.3"
 ignore = "0.4"
 ratatui = { version = "0.29", features = ["unstable-rendered-line-info"] }
+serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 similar = "2.7"
-tokio = { version = "1", features = ["macros", "time"] }
+tokio = { version = "1", features = ["io-util", "macros", "process", "rt", "time"] }
 unicode-segmentation = "1"
 unicode-width = "0.2"
 
 [dev-dependencies]
-codex-code-mode = { git = "https://github.com/openai/codex.git", rev = "1009efd55b938f3e7c7e04d2ca19e4e54b2d389d" }
 tempfile = "3"
 
 [profile.dev]
 debug = 0
-
-# Cargo only applies patches from the root manifest. Match Codex's workspace.
-[patch.crates-io]
-sqlx-core = { git = "https://github.com/transact-rs/sqlx", rev = "10462fa4414c6c7f1ed1d39bb31678e3b726878c" }
-sqlx-sqlite = { git = "https://github.com/transact-rs/sqlx", rev = "10462fa4414c6c7f1ed1d39bb31678e3b726878c" }
-tokio-tungstenite = { git = "https://github.com/openai-oss-forks/tokio-tungstenite", rev = "7a920470d62138955446b64220c7609e46ad770e" }
-tungstenite = { git = "https://github.com/openai-oss-forks/tungstenite-rs", rev = "e19950ef7828cb311e6d51a6bedcebf0192e055c" }

@@ -1,0 +1,159 @@
+//! Exercise the installed CLI boundary without a model, credentials or a Codex installation.
+#![cfg(unix)]
+
+use std::{
+    fs,
+    io::Write,
+    os::unix::fs::PermissionsExt,
+    process::{Command, Output, Stdio},
+};
+
+use serde_json::{Value, json};
+
+// Replay server messages and record the client's JSON independently of field order.
+fn run(server: &str, key: Option<&str>) -> (Output, Vec<Value>) {
+    let dir = tempfile::tempdir().unwrap();
+    let codex = dir.path().join("codex");
+    fs::write(
+        &codex,
+        format!(
+            r#"#!/bin/sh
+set -eu
+[ "$1" = app-server ] && [ "$2" = --listen ] && [ "$3" = stdio:// ] || exit 1
+receive() {{
+    IFS= read -r line || return 1
+    printf '%s\n' "$line" >> messages
+}}
+receive
+echo '{{"id":1,"result":{{}}}}'
+receive
+receive
+{server}
+"#
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(codex, fs::Permissions::from_mode(0o755)).unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_tsh"));
+    command
+        .current_dir(dir.path())
+        .env("PATH", dir.path())
+        .env_remove("CODEX_API_KEY");
+    if let Some(key) = key {
+        command.env("CODEX_API_KEY", key);
+    }
+    let mut child = command
+        .args(["-m", "demo"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"hello\nworld\n")
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    let messages = fs::read_to_string(dir.path().join("messages"))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    (output, messages)
+}
+
+#[test]
+fn handles_interleaved_requests_and_only_prints_the_final_answer() {
+    let (output, messages) = run(
+        r#"
+echo 'server diagnostics' >&2
+echo '{"id":2,"result":{"thread":{"id":"t"},"model":"demo"}}'
+receive
+# The server can reuse a pending client ID for its own request.
+echo '{"id":3,"method":"item/commandExecution/requestApproval","params":{"command":"ls"}}'
+echo '{"method":"item/agentMessage/delta","params":{"threadId":"t","turnId":"a","itemId":"i","delta":"partial"}}'
+echo '{"id":3,"result":{"turn":{"id":"a"}}}'
+receive
+echo '{"method":"item/fileChange/patchUpdated","params":{"threadId":"child","itemId":"i","changes":[{"path":"demo","kind":{"type":"add"},"diff":"hello"}]}}'
+echo '{"id":"patch","method":"item/fileChange/requestApproval","params":{"threadId":"child","itemId":"i"}}'
+receive
+echo '{"id":"other","method":"future/request","params":{}}'
+receive
+echo '{"method":"error","params":{"threadId":"t","turnId":"a","error":{"message":"retry"},"willRetry":true}}'
+echo '{"method":"item/completed","params":{"threadId":"t","turnId":"a","item":{"type":"agentMessage","text":"final"}}}'
+echo '{"method":"item/completed","params":{"threadId":"child","turnId":"a","item":{"type":"agentMessage","text":"ignore"}}}'
+echo '{"method":"turn/completed","params":{"threadId":"t","turn":{"id":"a","status":"completed"}}}'
+# Closing stdin must let the server finish cleanly.
+if receive; then exit 2; fi
+"#,
+        None,
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.stdout, b"final\n");
+    assert_eq!(messages[0]["method"], "initialize");
+    assert_eq!(
+        messages[0]["params"]["capabilities"]["requiredHumanApproval"],
+        false
+    );
+    assert_eq!(messages[1], json!({"method":"initialized"}));
+    assert_eq!(messages[2]["method"], "thread/start");
+    assert_eq!(
+        messages[2]["params"],
+        json!({"ephemeral":true,"model":"demo"})
+    );
+    assert_eq!(messages[3]["method"], "turn/start");
+    assert_eq!(messages[3]["params"]["threadId"], "t");
+    assert_eq!(messages[3]["params"]["input"][0]["text"], "hello\nworld\n");
+    assert_eq!(messages[4], json!({"id":3,"result":{"decision":"decline"}}));
+    assert_eq!(
+        messages[5],
+        json!({"id":"patch","result":{"decision":"decline"}})
+    );
+    assert_eq!(messages[6]["error"]["code"], -32601);
+}
+
+#[test]
+fn refuses_to_send_an_environment_key_to_persistent_storage() {
+    let (output, messages) = run(
+        r#"
+echo '{"id":2,"result":{"config":{"cli_auth_credentials_store":"file"}}}'
+if receive; then exit 2; fi
+"#,
+        Some("fake-key"),
+    );
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("Refusing to persist"));
+    assert_eq!(messages.last().unwrap()["method"], "config/read");
+    assert!(!format!("{messages:?}").contains("fake-key"));
+}
+
+#[test]
+fn reports_server_errors_without_writing_to_stdout() {
+    let (output, _) = run(
+        r#"
+echo '{"id":2,"error":{"code":-32602,"message":"unknown model"}}'
+"#,
+        None,
+    );
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("unknown model"));
+}
+
+#[test]
+fn reports_a_missing_local_cli() {
+    let empty = tempfile::tempdir().unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_tsh"))
+        .arg("hello")
+        .env("PATH", empty.path())
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("Install the Codex CLI"));
+}

@@ -4,7 +4,6 @@ use std::mem;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use codex_app_server_protocol::RequestId;
 use crossterm::event::{
     DisableBracketedPaste, EnableBracketedPaste, Event, EventStream, KeyCode, KeyEventKind,
     KeyModifiers,
@@ -23,6 +22,7 @@ use unicode_segmentation::UnicodeSegmentation;
 use crate::{
     Session, Update,
     prompt::{Prompt, Reply},
+    rpc::RequestId,
 };
 
 mod diff_view;
@@ -74,9 +74,6 @@ pub async fn run(session: &mut Session) -> Result<()> {
 async fn chat_loop(terminal: &mut DefaultTerminal, session: &mut Session) -> Result<()> {
     let mut events = EventStream::new();
     let mut chat = Chat::default();
-    if let Some(warning) = crate::session::code_mode_warning() {
-        chat.messages.push((Role::Status, warning));
-    }
     let mut changes = std::pin::pin!(crate::diff::watch(session.cwd.to_path_buf()));
     let mut animation = tokio::time::interval(Duration::from_millis(350));
     animation.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -110,7 +107,11 @@ async fn chat_loop(terminal: &mut DefaultTerminal, session: &mut Session) -> Res
                 chat.tick = (chat.tick + 1) % WORKING.len();
             }
             Some(result) = changes.next() => chat.diff.update(result),
-            update = session.next_update(chat.turn_id.as_deref()) => chat.update(update?),
+            event = session.next_event() => {
+                if let Some(update) = session.handle_event(event?, chat.turn_id.as_deref()).await? {
+                    chat.update(update);
+                }
+            }
         }
     }
 }
@@ -605,12 +606,11 @@ mod tests {
         chat.started("turn1".into());
         chat.draft.insert("follow-up");
         for id in 1..=3 {
-            let request = serde_json::from_value(json!({
+            let request = json!({
                 "method":"item/commandExecution/requestApproval", "id":id,
                 "params":{"command":format!("echo {id}"),"threadId":"thread",
                 "turnId":"turn1","itemId":"item","startedAtMs":0}
-            }))
-            .unwrap();
+            });
             chat.update(Update::Prompt(
                 Prompt::new(request, &Default::default()).unwrap(),
             ));

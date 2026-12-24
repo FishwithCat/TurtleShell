@@ -1,35 +1,12 @@
-use std::{collections::HashMap, path::PathBuf, sync::Arc};
+use std::{collections::HashMap, path::PathBuf};
 
-use anyhow::{Context, Result, bail};
-use codex_app_server_client::{
-    DEFAULT_IN_PROCESS_CHANNEL_CAPACITY, EmbeddedNetworkPolicy, InProcessAppServerClient,
-    InProcessClientStartArgs, InProcessServerEvent,
-};
-use codex_app_server_protocol::{
-    ClientRequest, FileUpdateChange, JSONRPCErrorError, RequestId, SandboxPolicy,
-    ServerNotification, ThreadItemPayload, ThreadStartParams, ThreadStartResponse,
-    TurnInterruptParams, TurnInterruptResponse, TurnStartParams, TurnStartResponse, TurnStatus,
-    UserInput, UserVerificationVerifyResponse,
-};
-use codex_config::LoaderOverrides;
-use codex_core::config::{ConfigBuilder, ConfigOverrides};
-use codex_core_api::{
-    Arg0DispatchPaths, EnvironmentManager, ExecServerRuntimeOptions, SessionSource,
-    ThreadStoreConfig, init_state_db,
-};
-use codex_feedback::CodexFeedback;
-use codex_install_context::InstallContext;
-use serde_json::json;
+use anyhow::{Context, Result, ensure};
+use serde_json::{Value, json};
 
-use crate::prompt::{Prompt, Reply};
-
-pub fn code_mode_warning() -> Option<String> {
-    let host = InstallContext::current().code_mode_host_program();
-    (!host.is_file()).then(|| format!(
-        "Code mode tools are unavailable. Missing {}. From the TurtleShell repository, run `cargo install --path . --locked` or `cargo build --locked --bins` for a local build.",
-        host.display()
-    ))
-}
+use crate::{
+    prompt::{FileUpdateChange, Prompt, Reply},
+    rpc::{Client, RequestId},
+};
 
 pub enum Update {
     Delta { item_id: String, text: String },
@@ -40,9 +17,8 @@ pub enum Update {
 }
 
 pub struct Session {
-    client: InProcessAppServerClient,
+    client: Client,
     thread_id: String,
-    request_number: i64,
     pub cwd: PathBuf,
     pub description: String,
     answer: Option<String>,
@@ -50,288 +26,192 @@ pub struct Session {
 }
 
 impl Session {
-    pub async fn start(
-        paths: Arg0DispatchPaths,
-        cwd: PathBuf,
-        model: Option<String>,
-        interactive: bool,
-    ) -> Result<Self> {
-        // An explicit thread/start cwd can grant trust. Set the loader's default instead.
-        let loader_overrides = LoaderOverrides {
-            default_cwd: Some(cwd.clone().try_into()?),
-            ..Default::default()
-        };
-        let policy = EmbeddedNetworkPolicy::load(&loader_overrides).await;
-        let mut config = ConfigBuilder::default()
-            .loader_overrides(loader_overrides.clone())
-            .harness_overrides(ConfigOverrides {
-                cwd: Some(cwd),
-                model: model.clone(),
-                ephemeral: Some(true),
-                codex_self_exe: paths.codex_self_exe.clone(),
-                codex_linux_sandbox_exe: paths.codex_linux_sandbox_exe.clone(),
-                ..Default::default()
-            })
-            .build()
-            .await
-            .context("Failed to load the Codex configuration")?;
-        config.experimental_thread_store = ThreadStoreConfig::InMemory {
-            id: "turtleshell".into(),
-        };
-        policy.activate(&mut config);
-        let runtime = ExecServerRuntimeOptions::from_optional_paths(
-            paths.codex_self_exe.clone(),
-            paths.codex_linux_sandbox_exe.clone(),
-        )?;
-        #[cfg(target_os = "macos")]
-        let runtime =
-            runtime.with_allowed_symlinked_codex_home(codex_config::allowed_symlinked_codex_home(
-                &config.config_layer_stack,
-                &config.codex_home,
-            ));
-        let environment = EnvironmentManager::from_codex_home(
-            config.codex_home.clone(),
-            Some(runtime),
-            policy.bind(config.http_client_factory()),
-        )
-        .await?;
-
-        let client = InProcessAppServerClient::start(InProcessClientStartArgs {
-            required_human_approval: interactive,
-            arg0_paths: paths,
-            state_db: init_state_db(&config).await,
-            config: Arc::new(config),
-            cli_overrides: vec![],
-            loader_overrides,
-            strict_config: false,
-            cloud_config_bundle: Default::default(),
-            embedded_network_policy: policy,
-            feedback: CodexFeedback::new(),
-            log_db: None,
-            environment_manager: Arc::new(environment),
-            config_warnings: vec![],
-            session_source: if interactive {
-                SessionSource::Cli
-            } else {
-                SessionSource::Exec
+    pub async fn start(cwd: PathBuf, model: Option<String>, interactive: bool) -> Result<Self> {
+        // Let Codex inherit the working directory. An explicit thread/start cwd can grant trust.
+        let mut client = Client::start(&cwd, interactive).await?;
+        let mut params = json!({"ephemeral":true});
+        if let Some(model) = model {
+            params["model"] = model.into();
+        }
+        let session = client.call("thread/start", params).await?;
+        let thread_id = field(&session["thread"], "id")?.to_owned();
+        let model = field(&session, "model")?;
+        let profile = session["activePermissionProfile"]["id"].as_str().unwrap_or(
+            match session["sandbox"]["type"].as_str() {
+                Some("readOnly") => "read-only",
+                Some("workspaceWrite") => "workspace-write",
+                Some("dangerFullAccess") => "full access",
+                Some("externalSandbox") => "external sandbox",
+                _ => "unknown permissions",
             },
-            enable_codex_api_key_env: true,
-            client_name: "turtleshell".into(),
-            client_version: env!("CARGO_PKG_VERSION").into(),
-            experimental_api: true,
-            mcp_server_openai_form_elicitation: true,
-            opt_out_notification_methods: vec![],
-            channel_capacity: DEFAULT_IN_PROCESS_CHANNEL_CAPACITY,
-        })
-        .await
-        .context("Failed to start the embedded Codex app server")?;
-
-        let result = client
-            .request_typed::<ThreadStartResponse>(ClientRequest::ThreadStart {
-                request_id: RequestId::Integer(0),
-                params: ThreadStartParams {
-                    model,
-                    ephemeral: Some(true),
-                    ..Default::default()
-                },
-            })
-            .await;
-        let session = match result {
-            Ok(session) => session,
-            Err(error) => {
-                let _ = client.shutdown().await;
-                return Err(error).context("Failed to start the Codex session");
-            }
-        };
-        let profile = session
-            .active_permission_profile
-            .as_ref()
-            .map(|p| p.id.as_str())
-            .unwrap_or(match session.sandbox {
-                SandboxPolicy::ReadOnly { .. } => "read-only",
-                SandboxPolicy::WorkspaceWrite { .. } => "workspace-write",
-                SandboxPolicy::DangerFullAccess => "full access",
-                SandboxPolicy::ExternalSandbox { .. } => "external sandbox",
-            });
+        );
         Ok(Self {
             client,
-            thread_id: session.thread.id,
-            request_number: 0,
-            cwd: session.cwd.to_path_buf(),
-            description: format!("{} · {profile}", session.model),
+            thread_id,
+            cwd: session["cwd"].as_str().map(PathBuf::from).unwrap_or(cwd),
+            description: format!("{model} · {profile}"),
             answer: None,
             patches: HashMap::new(),
         })
     }
 
     pub async fn shutdown(self) -> Result<()> {
-        Ok(self.client.shutdown().await?)
+        self.client.shutdown().await
     }
 
     pub async fn start_turn(&mut self, text: String) -> Result<String> {
-        self.request_number += 1;
-        let response: TurnStartResponse = self
+        let response = self
             .client
-            .request_typed(ClientRequest::TurnStart {
-                request_id: RequestId::Integer(self.request_number),
-                params: TurnStartParams {
-                    thread_id: self.thread_id.clone(),
-                    input: vec![UserInput::Text {
-                        text,
-                        text_elements: vec![],
-                    }],
-                    ..Default::default()
-                },
-            })
+            .call(
+                "turn/start",
+                json!({
+                    "threadId": self.thread_id,
+                    "input": [{"type":"text","text":text,"text_elements":[]}],
+                }),
+            )
             .await?;
         self.answer = None;
-        Ok(response.turn.id)
+        Ok(field(&response["turn"], "id")?.to_owned())
     }
 
     pub async fn interrupt(&mut self, turn_id: &str) -> Result<()> {
-        self.request_number += 1;
         self.client
-            .request_typed::<TurnInterruptResponse>(ClientRequest::TurnInterrupt {
-                request_id: RequestId::Integer(self.request_number),
-                params: TurnInterruptParams {
-                    thread_id: self.thread_id.clone(),
-                    turn_id: turn_id.into(),
-                },
-            })
+            .call(
+                "turn/interrupt",
+                json!({
+                    "threadId": self.thread_id, "turnId": turn_id
+                }),
+            )
             .await?;
         Ok(())
     }
 
     pub async fn respond(&mut self, id: RequestId, reply: Reply) -> Result<()> {
-        let response = match reply {
+        let result = match reply {
             Reply::Send(value) => value,
             Reply::Verify(params) => {
-                self.request_number += 1;
-                let result = self
-                    .client
-                    .request_typed::<UserVerificationVerifyResponse>(
-                        ClientRequest::UserVerificationVerify {
-                            request_id: RequestId::Integer(self.request_number),
-                            params,
-                        },
-                    )
-                    .await;
-                match result {
-                    Ok(verified) => json!({"action":"accept", "content":verified.proof}),
-                    Err(_) => json!({"action":"cancel"}),
+                match self.client.call("userVerification/verify", params).await {
+                    Ok(verified) if verified["proof"].is_object() => {
+                        json!({"action":"accept", "content":verified["proof"]})
+                    }
+                    _ => json!({"action":"cancel"}),
                 }
             }
         };
-        Ok(self.client.resolve_server_request(id, response).await?)
+        self.client.send(json!({"id":id,"result":result})).await
     }
 
-    pub async fn next_update(&mut self, turn_id: Option<&str>) -> Result<Update> {
-        loop {
-            let event = self
-                .client
-                .next_event()
-                .await
-                .context("The Codex session closed.")?;
-            match event {
-                InProcessServerEvent::Lagged { skipped } => bail!("Missed {skipped} Codex events."),
-                InProcessServerEvent::ServerRequest(request) => {
-                    // Requests may also come from a child agent or an MCP server between turns.
-                    let id = request.id().clone();
-                    if let Some(prompt) = Prompt::new(*request, &self.patches) {
-                        return Ok(Update::Prompt(prompt));
-                    }
-                    self.client
-                        .reject_server_request(
-                            id,
-                            JSONRPCErrorError {
-                                code: -32601,
-                                message: "No client handler is registered for this request.".into(),
-                                data: None,
-                            },
-                        )
-                        .await?;
-                }
-                InProcessServerEvent::ServerNotification(notification) => {
-                    if let Some(update) = self.notification(*notification, turn_id) {
-                        return Ok(update);
-                    }
-                }
+    // Only the read is cancellable by the TUI. Finish any response write outside select!.
+    pub async fn next_event(&mut self) -> Result<Value> {
+        self.client.next_event().await
+    }
+
+    pub async fn handle_event(
+        &mut self,
+        event: Value,
+        turn_id: Option<&str>,
+    ) -> Result<Option<Update>> {
+        if let Some(id) = event.get("id").cloned() {
+            ensure!(event["method"].is_string(), "Unexpected Codex response");
+            // A server request can come from a child agent or MCP between turns.
+            if let Some(prompt) = Prompt::new(event, &self.patches) {
+                return Ok(Some(Update::Prompt(prompt)));
             }
+            self.client
+                .send(json!({"id":id,"error":{
+                    "code":-32601,"message":"No client handler is registered for this request."
+                }}))
+                .await?;
+            return Ok(None);
         }
+        self.notification(field(&event, "method")?, &event["params"], turn_id)
     }
 
     fn notification(
         &mut self,
-        notification: ServerNotification,
+        method: &str,
+        p: &Value,
         turn_id: Option<&str>,
-    ) -> Option<Update> {
-        use ServerNotification as N;
-        use ThreadItemPayload as Item;
-        let current = |thread: &str, turn: &str| thread == self.thread_id && Some(turn) == turn_id;
-        match notification {
-            N::ServerRequestResolved(event) => Some(Update::Resolved(event.request_id)),
-            N::AgentMessageDelta(event) if current(&event.thread_id, &event.turn_id) => {
-                Some(Update::Delta {
-                    item_id: event.item_id,
-                    text: event.delta,
-                })
+    ) -> Result<Option<Update>> {
+        let current =
+            |id: &Value| p["threadId"] == self.thread_id && turn_id.is_some_and(|turn| id == turn);
+        let item = &p["item"];
+        let turn = &p["turn"];
+        match method {
+            "serverRequest/resolved" => Ok(Some(Update::Resolved(serde_json::from_value(
+                p["requestId"].clone(),
+            )?))),
+            "item/agentMessage/delta" if current(&p["turnId"]) => Ok(Some(Update::Delta {
+                item_id: field(p, "itemId")?.to_owned(),
+                text: field(p, "delta")?.to_owned(),
+            })),
+            "item/fileChange/patchUpdated" => {
+                self.patches.insert(
+                    (field(p, "threadId")?.into(), field(p, "itemId")?.into()),
+                    serde_json::from_value(p["changes"].clone())?,
+                );
+                Ok(None)
             }
-            N::FileChangePatchUpdated(event) => {
-                self.patches
-                    .insert((event.thread_id, event.item_id), event.changes);
-                None
-            }
-            N::ItemStarted(event) => {
-                let active = current(&event.thread_id, &event.turn_id);
-                let status = match event.item.payload {
-                    Item::FileChange { id, changes, .. } => {
-                        self.patches.insert((event.thread_id, id), changes);
+            "item/started" => {
+                let status = match field(item, "type")? {
+                    "fileChange" => {
+                        self.patches.insert(
+                            (field(p, "threadId")?.into(), field(item, "id")?.into()),
+                            serde_json::from_value(item["changes"].clone())?,
+                        );
                         "Editing files…".into()
                     }
-                    Item::CommandExecution { command, .. } => format!("Running {command}"),
-                    Item::McpToolCall { server, tool, .. } => format!("Calling {server}.{tool}"),
-                    Item::WebSearch(_) => "Searching the web…".into(),
-                    Item::CollabAgentToolCall { tool, .. } => format!("Agent · {tool:?}"),
-                    _ => return None,
+                    "commandExecution" => format!("Running {}", field(item, "command")?),
+                    "mcpToolCall" => format!(
+                        "Calling {}.{}",
+                        field(item, "server")?,
+                        field(item, "tool")?
+                    ),
+                    "webSearch" => "Searching the web…".into(),
+                    "collabAgentToolCall" => format!("Agent · {}", field(item, "tool")?),
+                    _ => return Ok(None),
                 };
-                active.then_some(Update::Status(status))
+                Ok(current(&p["turnId"]).then_some(Update::Status(status)))
             }
-            N::ItemCompleted(event) => {
-                match event.item.payload {
-                    Item::AgentMessage { text, .. }
-                        if current(&event.thread_id, &event.turn_id) =>
-                    {
-                        self.answer = Some(text)
+            "item/completed" => {
+                match field(item, "type")? {
+                    "agentMessage" if current(&p["turnId"]) => {
+                        self.answer = Some(field(item, "text")?.into())
                     }
-                    Item::FileChange { id, .. } => {
-                        self.patches.remove(&(event.thread_id, id));
+                    "fileChange" => {
+                        self.patches
+                            .remove(&(field(p, "threadId")?.into(), field(item, "id")?.into()));
                     }
                     _ => {}
                 }
-                None
+                Ok(None)
             }
-            N::Error(event) if current(&event.thread_id, &event.turn_id) => {
-                if event.will_retry {
-                    Some(Update::Status(event.error.message))
+            "error" if current(&p["turnId"]) => {
+                let message = field(&p["error"], "message")?.to_owned();
+                if p["willRetry"] == true {
+                    Ok(Some(Update::Status(message)))
                 } else {
-                    Some(Update::Finished(Err(anyhow::Error::msg(
-                        event.error.message,
-                    ))))
+                    Ok(Some(Update::Finished(Err(anyhow::Error::msg(message)))))
                 }
             }
-            N::TurnCompleted(event) if current(&event.thread_id, &event.turn.id) => {
-                let answer = match event.turn.status {
-                    TurnStatus::Completed => {
-                        self.answer.take().context("The model returned no text.")
-                    }
-                    _ => Err(anyhow::Error::msg(event.turn.error.map_or_else(
-                        || format!("Turn {:?}.", event.turn.status),
-                        |error| error.message,
-                    ))),
+            "turn/completed" if current(&turn["id"]) => {
+                let answer = match field(turn, "status")? {
+                    "completed" => self.answer.take().context("The model returned no text."),
+                    status => Err(anyhow::Error::msg(
+                        turn["error"]["message"]
+                            .as_str()
+                            .map_or_else(|| format!("Turn {status}."), str::to_owned),
+                    )),
                 };
-                Some(Update::Finished(answer))
+                Ok(Some(Update::Finished(answer)))
             }
-            _ => None,
+            _ => Ok(None),
         }
     }
+}
+
+fn field<'a>(value: &'a Value, name: &str) -> Result<&'a str> {
+    value[name]
+        .as_str()
+        .with_context(|| format!("Expected string field {name} from Codex"))
 }
