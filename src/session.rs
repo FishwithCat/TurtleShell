@@ -18,13 +18,84 @@ mod tests;
 use history::History;
 
 pub enum Update {
-    Delta { item_id: String, text: String },
-    CommandStarted { item_id: String, command: String },
-    CommandFinished { item_id: String },
+    Delta {
+        item_id: String,
+        text: String,
+    },
+    AgentMessage {
+        item_id: Option<String>,
+        text: String,
+    },
+    Activity {
+        item_id: String,
+        activity: Activity,
+        state: ActivityState,
+    },
     Status(String),
     Prompt(Prompt),
     Resolved(RequestId),
     Finished(Result<String>),
+}
+
+pub enum Activity {
+    Command(String),
+    Tool(String),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ActivityState {
+    Running,
+    Completed,
+    Failed,
+    Declined,
+    Interrupted,
+    Exit(i64),
+}
+
+fn activity(item: &Value, completed: bool) -> Option<Update> {
+    let kind = item["type"].as_str()?;
+    let detail = |name: &str, value: &Value| match value.as_str().filter(|s| !s.is_empty()) {
+        Some(text) => format!("{name} · {text}"),
+        None => name.to_owned(),
+    };
+    // Keep raw arguments, command output and tool results out of the transcript.
+    let activity = match kind {
+        "commandExecution" => {
+            Activity::Command(item["command"].as_str().unwrap_or("Shell command").into())
+        }
+        "mcpToolCall" => Activity::Tool(match (item["server"].as_str(), item["tool"].as_str()) {
+            (Some(server), Some(tool)) => format!("{server}.{tool}"),
+            _ => "MCP tool".into(),
+        }),
+        "dynamicToolCall" => Activity::Tool(detail("Tool", &item["tool"])),
+        "collabAgentToolCall" => Activity::Tool(detail("Agent", &item["tool"])),
+        "webSearch" => Activity::Tool(detail("Web search", &item["query"])),
+        "fileChange" => Activity::Tool(detail("Edit files", &item["changes"][0]["path"])),
+        "imageView" => Activity::Tool(detail("View image", &item["path"])),
+        "imageGeneration" => Activity::Tool("Generate image".into()),
+        _ => return None,
+    };
+    let state = if !completed {
+        ActivityState::Running
+    } else {
+        match item["status"].as_str() {
+            Some("declined") => ActivityState::Declined,
+            Some("interrupted" | "cancelled") => ActivityState::Interrupted,
+            _ if kind == "commandExecution"
+                && let Some(code) = item["exitCode"].as_i64() =>
+            {
+                ActivityState::Exit(code)
+            }
+            Some("failed") => ActivityState::Failed,
+            _ if item["success"] == false || !item["failure"].is_null() => ActivityState::Failed,
+            _ => ActivityState::Completed,
+        }
+    };
+    Some(Update::Activity {
+        item_id: item["id"].as_str()?.into(),
+        activity,
+        state,
+    })
 }
 
 pub struct SessionInfo {
@@ -446,52 +517,35 @@ impl Session {
                 );
                 Ok(None)
             }
-            "item/started" => {
-                let status = match field(item, "type")? {
-                    "fileChange" => {
-                        self.patches.insert(
-                            (field(p, "threadId")?.into(), field(item, "id")?.into()),
-                            serde_json::from_value(item["changes"].clone())?,
-                        );
-                        "Editing files…".into()
-                    }
-                    "commandExecution" if current(&p["turnId"]) => {
-                        return Ok(Some(Update::CommandStarted {
-                            item_id: field(item, "id")?.into(),
-                            command: field(item, "command")?.into(),
-                        }));
-                    }
-                    "mcpToolCall" => format!(
-                        "Calling {}.{}",
-                        field(item, "server")?,
-                        field(item, "tool")?
-                    ),
-                    "webSearch" => "Searching the web…".into(),
-                    "collabAgentToolCall" => format!("Agent · {}", field(item, "tool")?),
-                    _ => return Ok(None),
-                };
-                Ok(current(&p["turnId"]).then_some(Update::Status(status)))
-            }
-            "item/completed" => {
-                if current(&p["turnId"]) {
-                    self.history.tool(item);
-                }
-                match field(item, "type")? {
-                    "commandExecution" if current(&p["turnId"]) => {
-                        return Ok(Some(Update::CommandFinished {
-                            item_id: field(item, "id")?.into(),
-                        }));
-                    }
-                    "agentMessage" if current(&p["turnId"]) => {
-                        self.answer = Some(field(item, "text")?.into())
-                    }
-                    "fileChange" => {
+            "item/started" | "item/completed" => {
+                let completed = method == "item/completed";
+                // Approval requests may concern a child thread, even though its
+                // activity must not appear in the current chat.
+                if item["type"] == "fileChange" {
+                    let key = (field(p, "threadId")?.into(), field(item, "id")?.into());
+                    if completed {
+                        self.patches.remove(&key);
+                    } else {
                         self.patches
-                            .remove(&(field(p, "threadId")?.into(), field(item, "id")?.into()));
+                            .insert(key, serde_json::from_value(item["changes"].clone())?);
                     }
-                    _ => {}
                 }
-                Ok(None)
+                if !current(&p["turnId"]) {
+                    return Ok(None);
+                }
+                if completed {
+                    self.history.tool(item);
+                    if item["type"] == "agentMessage" {
+                        // Single-prompt output and replay use only the final answer.
+                        let text = field(item, "text")?.to_owned();
+                        self.answer = Some(text.clone());
+                        return Ok(Some(Update::AgentMessage {
+                            item_id: item["id"].as_str().map(str::to_owned),
+                            text,
+                        }));
+                    }
+                }
+                Ok(activity(item, completed))
             }
             "error" if current(&p["turnId"]) => {
                 let message = field(&p["error"], "message")?.to_owned();

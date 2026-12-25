@@ -23,7 +23,11 @@ tsh
 
 You can type while the footer shows `connecting…`. Press Enter to queue your message for delivery when Codex is ready. Esc cancels the queued message and returns to editing. Ctrl+C exits immediately during startup.
 
-Your messages start with `❯` on the terminal’s default background. The input field uses the same background, with a thin line above and below the draft. It grows from one to three lines as you type. The agent’s replies stream beside a green `●`. Chat highlights Markdown headings, bold text, file paths and inline code in replies. Fenced code blocks have their own background and basic syntax highlighting for common language tags. You can draft a follow-up while the agent works and send it once the turn ends. The agent keeps the conversation in memory until you start a new chat or exit.
+Your messages start with `❯` on the terminal’s default background. The input field uses the same background, with a thin line above and below the draft. It grows from one to three lines as you type. Each agent message streams beside its own green `●`. Progress updates stay in the conversation when the final answer arrives. Chat highlights Markdown headings, bold text, file paths and inline code in replies. Fenced code blocks have their own background and basic syntax highlighting for common language tags. You can draft a follow-up while the agent works and send it once the turn ends. The agent keeps the conversation in memory until you start a new chat or exit.
+
+Drag with the left mouse button over chat history and **release to copy**. Use the wheel while dragging to select across screens. Press **Esc** during a drag to cancel it or after copying to clear the highlight. Clicks and whitespace-only selections leave the clipboard unchanged. Copying keeps line breaks and indentation, omits role icons, call status labels and code block borders, and rejoins lines wrapped by the terminal.
+
+Local macOS sessions use `pbcopy`. SSH sessions and other platforms use OSC 52, which requires a terminal that allows clipboard writes.
 
 Type **`/`** at the start of an empty draft while idle to see local commands. Keep typing to filter, use **↑ / ↓** to select, **Tab** to complete or **Enter** to run the highlighted command. **Esc** closes the list and keeps your draft. Unmatched paths such as `/tmp/log.txt` remain ordinary messages.
 
@@ -31,7 +35,7 @@ In terminals with bracketed paste, chat folds a paste of at least 10 lines into 
 
 Type **`/new`** on its own while idle to start a fresh chat. This clears the conversation and its summary once the new thread is ready. Your provider, model, reasoning effort, working directory and Git changes stay in place.
 
-The footer shows a spinner and elapsed time while connecting or working. While shell commands run, chat shows each active command beside `$`. Commands in the same shell call appear separately, with each pipeline kept together. If you scroll up during a reply, a count above the draft shows how many new lines arrived. Scroll back to the bottom to resume following the reply.
+The footer shows a spinner and elapsed time while connecting or working. Chat keeps shell commands (`$`) and tool calls (`◆`) in the order they started. Each call updates in place with its status or exit code. Commands in the same shell call appear on separate lines with each pipeline kept together and one exit code for the whole call. If you scroll up during a reply, a count above the draft shows how many new lines arrived. Scroll back to the bottom to resume following the reply.
 
 ### Appearance
 
@@ -129,8 +133,9 @@ Use the mouse wheel or trackpad to scroll the pane under the pointer without cha
 | Ctrl+U | Clear the draft |
 | Page Up / Page Down in chat | Scroll chat by one page |
 | Up / Down in chat | Scroll chat one line at a time |
-| Esc in chat | Cancel an active reply or exit an idle chat |
-| Ctrl+C | Exit at any time |
+| Esc in chat | Clear a selection, cancel an active reply or exit an idle chat |
+| Ctrl+C or right-click with a selection | Copy again and clear the selection |
+| Ctrl+C without a selection | Exit |
 
 Binary files, non-UTF-8 files, files over 1 MiB or 50,000 lines, submodule changes and unresolved conflicts get a summary. For symlinks, the diff shows the link target path.
 

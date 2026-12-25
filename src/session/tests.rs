@@ -59,6 +59,53 @@ async fn turn(session: &mut Session, prompt: &str) -> Result<String> {
 }
 
 #[tokio::test]
+async fn chat_receives_each_message_and_call_but_replay_keeps_the_final_answer() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut session = connect(&dir, "").await;
+    session.history.begin("ask".into());
+    let item = |item: Value| json!({"threadId":"a","turnId":"1","item":item});
+    let mut event =
+        |method, params: Value| session.notification(method, &params, Some("1")).unwrap();
+    let tool = item(
+        json!({"type":"mcpToolCall","id":"tool","server":"files","tool":"read","arguments":{"key":"secret"}}),
+    );
+    assert!(matches!(
+        event("item/completed", item(json!({"type":"agentMessage","id":"p","text":"progress"}))),
+        Some(Update::AgentMessage { item_id: Some(id), text }) if id == "p" && text == "progress"
+    ));
+    let mut other = tool.clone();
+    other["threadId"] = json!("child");
+    assert!(event("item/started", other).is_none());
+    assert!(matches!(
+        event("item/started", tool.clone()),
+        Some(Update::Activity { item_id, activity: Activity::Tool(name), state: ActivityState::Running }) if item_id == "tool" && name == "files.read"
+    ));
+    let mut failed = tool;
+    failed["item"]["status"] = json!("failed");
+    assert!(matches!(
+        event("item/completed", failed),
+        Some(Update::Activity { item_id, state: ActivityState::Failed, .. }) if item_id == "tool"
+    ));
+    assert!(matches!(
+        event("item/completed", item(json!({"type":"commandExecution","id":"cmd","command":"pwd","exitCode":2,"status":"failed"}))),
+        Some(Update::Activity { item_id, activity: Activity::Command(command), state: ActivityState::Exit(2) }) if item_id == "cmd" && command == "pwd"
+    ));
+    assert!(matches!(
+        event("item/completed", item(json!({"type":"agentMessage","id":"answer","text":"final"}))),
+        Some(Update::AgentMessage { item_id: Some(id), text }) if id == "answer" && text == "final"
+    ));
+    assert!(matches!(
+        event("turn/completed", json!({"threadId":"a","turn":{"id":"1","status":"completed"}})),
+        Some(Update::Finished(Ok(answer))) if answer == "final"
+    ));
+    let items = session.history.items();
+    let replay = items[1]["content"][0]["text"].as_str().unwrap();
+    assert!(replay.ends_with("final"));
+    assert!(!replay.contains("progress") && !replay.contains("secret"));
+    session.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn returns_to_the_original_provider_with_each_exchange_once() {
     let dir = tempfile::tempdir().unwrap();
     let mut session = connect(&dir, r#"

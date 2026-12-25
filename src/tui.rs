@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use crossterm::event::{
     DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event,
-    EventStream, KeyCode, KeyEventKind, KeyModifiers, MouseEventKind,
+    EventStream, KeyCode, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind,
 };
 use crossterm::execute;
 use futures_util::{StreamExt, TryStreamExt};
@@ -33,11 +33,13 @@ use crate::{
 mod command;
 mod diff_view;
 mod draft;
+mod history;
 mod markdown;
 mod model_picker;
 mod picker;
 mod slash;
 mod theme;
+mod transcript;
 use diff_view::DiffView;
 use draft::Draft;
 use model_picker::ModelPicker;
@@ -140,10 +142,18 @@ async fn chat_loop<F: Future<Output = Result<Session>>>(
     start: impl Fn(Option<Secret>) -> F,
     connected: &mut Option<Session>,
 ) -> Result<()> {
-    // Mouse capture also reports every pointer movement. Only redraw for wheel input.
+    // Mouse capture also reports every pointer movement. Ignore motion without a button.
     let mut events = EventStream::new().try_filter(|event| {
         ready(match event {
-            Event::Mouse(mouse) => wheel_key(mouse.kind).is_some(),
+            Event::Mouse(mouse) => {
+                wheel_key(mouse.kind).is_some()
+                    || matches!(
+                        mouse.kind,
+                        MouseEventKind::Down(MouseButton::Left | MouseButton::Right)
+                            | MouseEventKind::Drag(MouseButton::Left)
+                            | MouseEventKind::Up(MouseButton::Left)
+                    )
+            }
             _ => true,
         })
     });
@@ -180,6 +190,12 @@ async fn chat_loop<F: Future<Output = Result<Session>>>(
     loop {
         match action {
             Action::Quit => return Ok(()),
+            Action::Copy(text) => {
+                if let Err(error) = history::copy(&text) {
+                    chat.selection.clear();
+                    chat.error(anyhow::Error::from(error).context("Clipboard copy failed"));
+                }
+            }
             Action::Cancel => {
                 if let Some(id) = &chat.turn_id {
                     match session.interrupt(id).await {
@@ -264,6 +280,9 @@ async fn chat_loop<F: Future<Output = Result<Session>>>(
                 }
                 chat.draw(frame, session.info(), snapshot.as_ref());
             })?;
+            if let Some(copy) = chat.selection.take_pending_copy() {
+                break copy;
+            }
             tokio::select! {
                 event = events.next() => break chat.handle(event.context("Terminal input closed")??),
                 _ = tokio::time::sleep(TICK), if chat.turn_id.is_some() && chat.prompts.is_empty() => {
@@ -307,6 +326,8 @@ const STOPPING: &str = "Stopping…";
 enum Role {
     User,
     Agent,
+    Streaming,
+    Tool,
     Status,
     Command,
     Error,
@@ -316,7 +337,8 @@ impl Role {
     fn icon(self) -> Span<'static> {
         match self {
             Self::User => "❯".fg(T.accent).bold(),
-            Self::Agent => "●".fg(T.success),
+            Self::Agent | Self::Streaming => "●".fg(T.success),
+            Self::Tool => "◆".fg(T.accent),
             Self::Status => "●".fg(T.muted),
             Self::Command => "$".fg(T.muted).bold(),
             Self::Error => "!".fg(T.error).bold(),
@@ -325,8 +347,8 @@ impl Role {
 
     fn style(self) -> Style {
         match self {
-            Self::User | Self::Agent => Style::new(),
-            Self::Command | Self::Status => Style::new().fg(T.muted),
+            Self::User | Self::Agent | Self::Streaming => Style::new(),
+            Self::Tool | Self::Command | Self::Status => Style::new().fg(T.muted),
             Self::Error => Style::new().fg(T.error),
         }
     }
@@ -337,7 +359,7 @@ struct Chat {
     diff: DiffView,
     diff_area: Rect,
     picker: Option<Picker>,
-    messages: Vec<(Role, String)>,
+    messages: transcript::Transcript,
     draft: Draft,
     slash: slash::Menu,
     prompts: VecDeque<Prompt>,
@@ -347,10 +369,8 @@ struct Chat {
     busy_since: Option<Instant>,
     read_height: u16,
     history_width: u16,
-    item_id: String,
-    partial: String,
+    selection: history::Selection,
     status: String,
-    commands: Vec<(String, Vec<String>)>,
     scroll: u16,
     bottom: u16,
     page: u16,
@@ -358,6 +378,7 @@ struct Chat {
 
 #[derive(Debug, PartialEq)]
 enum Action {
+    Copy(String),
     None,
     Send,
     ChooseModel,
@@ -466,12 +487,39 @@ impl Chat {
             return self.handle_prompt(event);
         }
         match event {
+            Event::Mouse(mouse) if self.picker.is_none() && !self.slash_open() => {
+                if mouse.kind == MouseEventKind::Down(MouseButton::Right)
+                    && self.selection.selected()
+                {
+                    return Action::Copy(self.selection.take());
+                }
+                self.selection.mouse(
+                    mouse.kind,
+                    Position::new(mouse.column, mouse.row),
+                    self.scroll,
+                );
+            }
+            Event::Resize(_, _) => self.selection.clear(),
             Event::Paste(text) if !self.diff.focused && self.picker.is_none() => {
+                self.selection.clear();
                 self.slash = Default::default();
                 self.draft.paste(text);
             }
             Event::Key(key) if key.kind != KeyEventKind::Release => {
                 let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+                if self.selection.active() {
+                    if ctrl && key.code == KeyCode::Char('c') {
+                        return if self.selection.selected() {
+                            Action::Copy(self.selection.take())
+                        } else {
+                            Action::None
+                        };
+                    }
+                    self.selection.clear();
+                    if key.code == KeyCode::Esc {
+                        return Action::None;
+                    }
+                }
                 // Terminals can report Shift+Tab as either BackTab or a modified Tab.
                 let code = match key.code {
                     KeyCode::Tab if key.modifiers.contains(KeyModifiers::SHIFT) => KeyCode::BackTab,
@@ -575,7 +623,7 @@ impl Chat {
 
     fn started(&mut self, id: String) {
         self.messages
-            .push((Role::User, mem::take(&mut self.draft).text));
+            .push(Role::User, mem::take(&mut self.draft).text);
         self.slash = Default::default();
         self.turn_id = Some(id);
         self.busy_since = Some(Instant::now());
@@ -583,30 +631,29 @@ impl Chat {
     }
 
     fn error(&mut self, error: anyhow::Error) {
-        self.messages.push((Role::Error, error.to_string()));
+        self.messages.push(Role::Error, error.to_string());
         self.scroll = self.bottom;
     }
 
     fn update(&mut self, update: Update) {
+        if self.status != STOPPING
+            && matches!(
+                update,
+                Update::Delta { .. } | Update::AgentMessage { .. } | Update::Activity { .. }
+            )
+        {
+            self.status.clear();
+        }
         match update {
-            Update::Delta { item_id, text } => {
-                if self.item_id != item_id {
-                    self.partial.clear();
-                    self.item_id = item_id;
-                }
-                self.partial.push_str(&text);
-                self.status.clear();
+            Update::Delta { item_id, text } => self.messages.delta(item_id, text),
+            Update::AgentMessage { item_id, text } => {
+                self.messages.complete(item_id, text);
             }
-            Update::CommandStarted { item_id, command } => {
-                if self.status != STOPPING {
-                    self.status.clear();
-                }
-                self.commands
-                    .push((item_id, command::running_lines(&command)));
-            }
-            Update::CommandFinished { item_id } => {
-                self.commands.retain(|(id, _)| id != &item_id);
-            }
+            Update::Activity {
+                item_id,
+                activity,
+                state,
+            } => self.messages.activity(item_id, activity, state),
             Update::Status(message) => self.status = message,
             Update::Prompt(prompt) => self.prompts.push_back(prompt),
             Update::Resolved(id) => {
@@ -618,19 +665,17 @@ impl Chat {
             Update::Finished(result) => {
                 self.turn_id = None;
                 self.busy_since = None;
-                self.partial.clear();
                 self.status.clear();
-                self.commands.clear();
-                match result {
-                    Ok(answer) => self.messages.push((Role::Agent, answer)),
-                    Err(error) => self.error(error),
+                self.messages.finish();
+                if let Err(error) = result {
+                    self.error(error);
                 }
             }
         }
     }
 
     fn waiting(&self) -> bool {
-        self.turn_id.is_some() && self.partial.is_empty() && self.status.is_empty()
+        self.turn_id.is_some() && !self.messages.streaming() && self.status.is_empty()
     }
 
     fn draw_diff(&mut self, frame: &mut Frame, area: Rect) {
@@ -643,6 +688,7 @@ impl Chat {
             self.diff_area = Rect::default();
         }
         let Some([area, footer]) = Self::chat_area(frame) else {
+            self.selection = Default::default();
             return;
         };
         let show_diff = self.diff.focused || !self.diff.is_empty();
@@ -664,6 +710,7 @@ impl Chat {
         }
         let wrap_status = self.draw_footer(frame, footer, info, hidden);
         if let Some(prompt) = self.prompts.front() {
+            self.selection = Default::default();
             let [title, details, hint, input] = Layout::vertical([
                 Constraint::Length(1),
                 Constraint::Min(1),
@@ -700,6 +747,7 @@ impl Chat {
         // of that row. Keep the diff off input rows.
         let menu_area = self.draw_input(frame, area, min_history);
         if diff_only {
+            self.selection = Default::default();
             self.draw_diff(frame, menu_area);
             return;
         }
@@ -808,12 +856,12 @@ impl Chat {
             ("idle", T.muted)
         } else if self.status == STOPPING {
             (STOPPING, T.warning)
-        } else if !self.commands.is_empty() || self.waiting() {
+        } else if self.waiting() {
             ("working", T.accent)
         } else if self.status.is_empty() {
             ("streaming", T.streaming)
         } else {
-            // A detailed tool status can move into history to protect the shortcuts.
+            // A long retry message can move into history to protect the shortcuts.
             let budget = width.saturating_sub(icon.width() + "working ".width());
             let actions = self.footer_actions(budget, hidden_diff);
             if plain_text(&self.status).width() + 3 + model.width().max(actions.width()) <= width {
@@ -823,6 +871,10 @@ impl Chat {
                 ("working", T.accent)
             }
         };
+        if self.selection.selected() && self.prompts.is_empty() {
+            frame.render_widget(self.selection.hint().fg(T.accent), area);
+            return wrap_status;
+        }
         let mut left = Line::from(vec![icon.fg(color), plain_text(status).fg(color)]);
         if running && elapsed.as_secs() > 0 {
             let timer = format!(" {}s", elapsed.as_secs());
@@ -963,64 +1015,14 @@ impl Chat {
     fn draw_history(&mut self, frame: &mut Frame, area: Rect, wrap_status: bool) -> u16 {
         let [gutter, body] =
             Layout::horizontal([Constraint::Length(2), Constraint::Min(1)]).areas(area);
-        let active = if wrap_status {
-            Some((Role::Status, self.status.as_str()))
-        } else if !self.partial.is_empty() {
-            Some((Role::Agent, self.partial.as_str()))
-        } else {
-            None
-        };
-
-        // Keep icons in their own column so wrapped text stays aligned.
-        let mut height = 0u16;
-        let mut paragraphs = Vec::new();
-        let mut last_command = false;
-        let commands = self
-            .commands
-            .iter()
-            .flat_map(|(_, lines)| lines.iter().map(|line| (Role::Command, line.as_str())));
-        for (role, text) in self
+        let history = self
             .messages
+            .lines(body.width, wrap_status.then_some(&self.status));
+        let height = history
             .iter()
-            .map(|(role, text)| (*role, text.as_str()))
-            .chain(active)
-            .chain(commands)
-        {
-            let lines = if matches!(role, Role::Agent) {
-                markdown::lines(text)
-            } else {
-                text.lines()
-                    .map(|line| Line::from(plain_text(line)))
-                    .collect()
-            };
-            let command = matches!(role, Role::Command);
-            if height > 0 && !(command && last_command) {
-                height = height.saturating_add(1);
-            }
-            last_command = command;
-
-            // Paragraph fills the entire wrapped rectangle with its own style.
-            // Group consecutive code rows so the tint extends to the right edge.
-            let mut rows = lines.into_iter().peekable();
-            let mut first = true;
-            while let Some(line) = rows.next() {
-                let bg = line.style.bg;
-                let mut group = vec![line];
-                while let Some(next) = rows.next_if(|l| l.style.bg == bg) {
-                    group.push(next);
-                }
-                let style = bg.map_or(role.style(), |color| T.panel(color));
-                let paragraph = Paragraph::new(group)
-                    .style(style)
-                    .wrap(Wrap { trim: false });
-                let count = paragraph.line_count(body.width).min(u16::MAX as usize) as u16;
-                paragraphs.push((height, count, first.then(|| role.icon()), style, paragraph));
-                first = false;
-                height = height.saturating_add(count);
-            }
-        }
+            .fold(0u16, |height, line| height.saturating_add(line.height()));
         let bottom = height.saturating_sub(area.height);
-        if self.scroll == self.bottom || self.scroll > bottom {
+        if (self.scroll == self.bottom && !self.selection.active()) || self.scroll > bottom {
             self.scroll = bottom;
         }
         self.bottom = bottom;
@@ -1034,27 +1036,8 @@ impl Chat {
             .read_height
             .min(height)
             .max(self.scroll.saturating_add(area.height));
-        for (start, count, icon, style, paragraph) in paragraphs {
-            let skip = self.scroll.saturating_sub(start);
-            let row = start.saturating_sub(self.scroll);
-            if skip >= count || row >= body.height {
-                continue;
-            }
-            let y = body.y + row;
-            let visible = (count - skip).min(body.height - row);
-            frame
-                .buffer_mut()
-                .set_style(Rect::new(gutter.x, y, gutter.width, visible), style);
-            if skip == 0
-                && let Some(icon) = icon
-            {
-                frame.render_widget(icon, Rect::new(gutter.x, y, gutter.width, 1));
-            }
-            frame.render_widget(
-                paragraph.scroll((skip, 0)),
-                Rect::new(body.x, y, body.width, visible),
-            );
-        }
+        self.selection
+            .draw(frame, gutter, body, self.scroll, history);
         height.saturating_sub(self.read_height)
     }
 }
@@ -1092,6 +1075,7 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+    use crate::session::{Activity, ActivityState};
     use crossterm::event::{KeyEvent, MouseEvent};
     use ratatui::style::Modifier;
     use ratatui::{Terminal, backend::TestBackend};
@@ -1104,6 +1088,14 @@ mod tests {
             provider: Some("openai".into()),
             cwd: "/work/project".into(),
         }
+    }
+
+    fn finish_reply(chat: &mut Chat, text: &str) {
+        chat.update(Update::AgentMessage {
+            item_id: None,
+            text: text.into(),
+        });
+        chat.update(Update::Finished(Ok(text.into())));
     }
 
     fn key(code: KeyCode) -> Event {
@@ -1280,9 +1272,9 @@ mod tests {
     #[test]
     fn only_code_blocks_are_shaded_in_chat() {
         let mut chat = Chat::default();
-        chat.messages.push((Role::User, "question".into()));
+        chat.messages.push(Role::User, "question".into());
         chat.messages
-            .push((Role::Agent, "answer\n```rs\nlet a = 1;\n```\nend".into()));
+            .push(Role::Agent, "answer\n```rs\nlet a = 1;\n```\nend".into());
         chat.draft.insert("中文");
         let mut terminal = Terminal::new(TestBackend::new(60, 14)).unwrap();
         terminal
@@ -1365,7 +1357,7 @@ mod tests {
         chat.handle(key(KeyCode::PageDown));
         chat.handle(key(KeyCode::PageDown));
         assert!(!render(&mut chat, 80, 12)[7].contains('↓'));
-        chat.update(Update::Finished(Ok("done".into())));
+        finish_reply(&mut chat, "done");
         assert!(chat.busy_since.is_none());
         assert!(render(&mut chat, 80, 12)[11].contains("○ idle"));
     }
@@ -1422,13 +1414,174 @@ mod tests {
         assert_eq!(chat.connecting_input(ctrl('c'), Action::Send), Action::Quit);
     }
 
-    fn wheel(kind: MouseEventKind, column: u16, row: u16) -> Event {
+    fn mouse(kind: MouseEventKind, column: u16, row: u16) -> Event {
         Event::Mouse(MouseEvent {
             kind,
             column,
             row,
             modifiers: KeyModifiers::NONE,
         })
+    }
+
+    fn drag(chat: &mut Chat, from: (u16, u16), to: (u16, u16)) {
+        use MouseButton::Left;
+        chat.handle(mouse(MouseEventKind::Down(Left), from.0, from.1));
+        chat.handle(mouse(MouseEventKind::Drag(Left), to.0, to.1));
+        chat.handle(mouse(MouseEventKind::Up(Left), to.0, to.1));
+    }
+
+    #[test]
+    fn auto_copy_uses_the_release_position_once_and_keeps_ctrl_c_from_quitting() {
+        use MouseButton::Left;
+        let mut chat = Chat::default();
+        chat.messages.push(Role::User, "hello 你好!".into());
+        render(&mut chat, 60, 12);
+        chat.handle(mouse(MouseEventKind::Down(Left), 3, 0));
+        chat.handle(mouse(MouseEventKind::Drag(Left), 6, 0));
+        assert!(render(&mut chat, 60, 12)[11].contains("Release to copy"));
+        assert_eq!(chat.selection.take_pending_copy(), None);
+        chat.handle(mouse(MouseEventKind::Up(Left), 12, 0));
+        render(&mut chat, 60, 12);
+        let copy = Action::Copy("hello 你好".into());
+        assert_eq!(chat.selection.take_pending_copy().as_ref(), Some(&copy));
+        assert!(render(&mut chat, 60, 12)[11].contains("Copy sent"));
+        assert_eq!(chat.selection.take_pending_copy(), None);
+        let ctrl_c = Event::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        assert_eq!(chat.handle(ctrl_c), copy);
+    }
+
+    #[test]
+    fn clicks_cancelled_drags_and_blank_selections_leave_the_clipboard_alone() {
+        use MouseButton::Left;
+        let mut chat = Chat::default();
+        chat.messages.push(Role::User, "hello   world".into());
+        render(&mut chat, 60, 12);
+        drag(&mut chat, (3, 0), (3, 0));
+        render(&mut chat, 60, 12);
+        assert_eq!(chat.selection.take_pending_copy(), None);
+        chat.handle(mouse(MouseEventKind::Down(Left), 3, 0));
+        chat.handle(mouse(MouseEventKind::Drag(Left), 7, 0));
+        render(&mut chat, 60, 12);
+        assert_eq!(chat.handle(key(KeyCode::Esc)), Action::None);
+        chat.handle(mouse(MouseEventKind::Up(Left), 7, 0));
+        render(&mut chat, 60, 12);
+        assert_eq!(chat.selection.take_pending_copy(), None);
+        for (from, to) in [(8, 10), (20, 30)] {
+            drag(&mut chat, (from, 0), (to, 0));
+            render(&mut chat, 60, 12);
+            assert_eq!(chat.selection.take_pending_copy(), Some(Action::None));
+            assert!(!chat.selection.active());
+        }
+    }
+
+    #[test]
+    fn reverse_selection_highlights_whole_graphemes_and_copies_rendered_markdown() {
+        let mut chat = Chat::default();
+        chat.messages
+            .push(Role::Agent, "a**你好**e\u{301}🙂z".into());
+        chat.draft.insert("unsent");
+        let mut terminal = Terminal::new(TestBackend::new(60, 12)).unwrap();
+        terminal
+            .draw(|f| chat.draw(f, &session_info(), None))
+            .unwrap();
+        // Start and end on the second cells of the emoji and the first Han character.
+        drag(&mut chat, (10, 0), (5, 0));
+        terminal
+            .draw(|f| chat.draw(f, &session_info(), None))
+            .unwrap();
+        let b = terminal.backend().buffer();
+        for x in [4, 6, 8, 9] {
+            assert!(b[(x, 0)].modifier.contains(Modifier::REVERSED));
+        }
+        for x in [1, 3, 11] {
+            assert!(!b[(x, 0)].modifier.contains(Modifier::REVERSED));
+        }
+        let ctrl_c = || Event::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        assert_eq!(chat.handle(ctrl_c()), Action::Copy("你好e\u{301}🙂".into()));
+        assert_eq!(chat.draft.text, "unsent");
+        assert_eq!(chat.handle(ctrl_c()), Action::Quit);
+    }
+
+    #[test]
+    fn mouse_copy_preserves_hard_breaks_and_code_indentation_across_wraps() {
+        let mut chat = Chat::default();
+        chat.messages
+            .push(Role::User, "0123456789 abcdefghijklmnopqrstuv".into());
+        chat.messages
+            .push(Role::Agent, "```rs\n  let x = 1;\n  x\n```".into());
+        let before = render(&mut chat, 14, 18);
+        assert_eq!(before[0].trim(), "❯ 0123456789");
+        assert_eq!(before[1].trim(), "abcdefghij");
+        assert_eq!(before[2].trim(), "klmnopqrst");
+        drag(&mut chat, (5, 0), (13, 17));
+        render(&mut chat, 14, 18);
+        assert_eq!(
+            chat.handle(mouse(MouseEventKind::Down(MouseButton::Right), 6, 3)),
+            Action::Copy("23456789 abcdefghijklmnopqrstuv\n\n  let x = 1;\n  x".into())
+        );
+    }
+
+    #[test]
+    fn selection_stays_on_history_rows_while_scrolling_and_streaming() {
+        let mut chat = Chat {
+            turn_id: Some("turn".into()),
+            ..Default::default()
+        };
+        chat.messages
+            .delta("a".into(), "one\ntwo\nthree\nfour\nfive\nsix".into());
+        render(&mut chat, 60, 9);
+        assert_eq!(chat.scroll, 2);
+        chat.handle(mouse(MouseEventKind::Down(MouseButton::Left), 5, 3));
+        chat.update(Update::Delta {
+            item_id: "a".into(),
+            text: "\nseven".into(),
+        });
+        render(&mut chat, 60, 9);
+        assert_eq!(chat.scroll, 2);
+        chat.handle(mouse(MouseEventKind::ScrollUp, 3, 0));
+        render(&mut chat, 60, 9);
+        chat.handle(mouse(MouseEventKind::Up(MouseButton::Left), 3, 0));
+        render(&mut chat, 60, 9);
+        assert_eq!(
+            chat.selection.take_pending_copy(),
+            Some(Action::Copy("two\nthree\nfour\nfive\nsix".into()))
+        );
+    }
+
+    #[test]
+    fn released_selection_stops_at_the_current_end_of_a_stream() {
+        let mut chat = Chat::default();
+        chat.messages.delta("a".into(), "hello".into());
+        render(&mut chat, 60, 9);
+        drag(&mut chat, (25, 0), (3, 0));
+        render(&mut chat, 60, 9);
+        assert_eq!(
+            chat.selection.take_pending_copy(),
+            Some(Action::Copy("hello".into()))
+        );
+        chat.messages.delta("a".into(), " world".into());
+        render(&mut chat, 60, 9);
+        assert_eq!(chat.selection.take_pending_copy(), None);
+        assert_eq!(chat.selection.take(), "hello");
+    }
+
+    #[test]
+    fn selection_excludes_other_panes_and_esc_clears_before_cancel() {
+        let mut chat = chat_with_diff();
+        chat.turn_id = Some("turn".into());
+        chat.messages.push(Role::User, "hello world".into());
+        render(&mut chat, 180, 20);
+        for (x, y) in [(chat.diff_area.x, 0), (3, 17), (1, 0)] {
+            drag(&mut chat, (x, y), (7, 0));
+            assert!(!chat.selection.active());
+        }
+        drag(&mut chat, (3, 0), (7, 0));
+        assert!(chat.selection.selected());
+        assert_eq!(chat.handle(key(KeyCode::Esc)), Action::None);
+        assert!(!chat.selection.active());
+        assert_eq!(chat.handle(key(KeyCode::Esc)), Action::Cancel);
+        drag(&mut chat, (3, 0), (3, 0));
+        assert!(!chat.selection.active());
     }
 
     fn model_picker() -> Picker {
@@ -1511,7 +1664,7 @@ mod tests {
         chat.started("busy".into());
         chat.draft.insert("/new");
         assert_eq!(chat.handle(key(KeyCode::Enter)), Action::None);
-        chat.update(Update::Finished(Ok("old answer".into())));
+        finish_reply(&mut chat, "old answer");
         assert_eq!(chat.handle(key(KeyCode::Enter)), Action::New);
         chat.reset_conversation();
         assert!(chat.messages.is_empty() && chat.draft.text.is_empty());
@@ -1571,7 +1724,7 @@ mod tests {
         assert!(screen[13].contains("gpt-5.5"));
         assert!(screen[13].contains("Esc decline"));
         chat.handle(key(KeyCode::Char('y')));
-        chat.handle(wheel(MouseEventKind::ScrollDown, 30, 5));
+        chat.handle(mouse(MouseEventKind::ScrollDown, 30, 5));
         render(&mut chat, 60, 14);
         assert_eq!(chat.review_scroll, 1);
         assert_eq!(chat.reply.text, "y");
@@ -1642,7 +1795,7 @@ mod tests {
         assert_status_color(&mut chat, T.streaming);
         chat.update(Update::Status(STOPPING.into()));
         assert_status_color(&mut chat, T.warning);
-        chat.update(Update::Finished(Ok("done".into())));
+        finish_reply(&mut chat, "done");
         assert_status_color(&mut chat, T.muted);
     }
 
@@ -1680,13 +1833,14 @@ mod tests {
 
         chat.draft.insert("test");
         chat.started("turn1".into());
-        chat.update(Update::CommandStarted {
+        chat.update(Update::Activity {
             item_id: "cmd".into(),
-            command: "/bin/zsh -lc 'cargo test --locked'".into(),
+            activity: Activity::Command("/bin/zsh -lc 'cargo test --locked'".into()),
+            state: ActivityState::Running,
         });
         let screen = render(&mut chat, 80, 12);
         assert!(screen[0].contains("❯ test"));
-        assert_eq!(screen[2].trim(), "$ cargo test --locked");
+        assert_eq!(screen[2].trim(), "$ cargo test --locked  · running");
         assert!(screen[7].trim().is_empty());
         assert!(animated_status(&screen[11]).starts_with("working · /work/project"));
         assert_eq!(screen.join("\n").matches("$ cargo test").count(), 1);
@@ -1695,30 +1849,33 @@ mod tests {
         assert!(screen[2].contains("$ cargo test"));
         assert!(animated_status(&screen[11]).starts_with("working"));
         assert!(screen[11].trim_end().ends_with("Esc cancel"));
-        chat.update(Update::CommandFinished {
+        chat.update(Update::Activity {
             item_id: "cmd".into(),
+            activity: Activity::Command("cargo test --locked".into()),
+            state: ActivityState::Exit(0),
         });
         let screen = render(&mut chat, 80, 12);
-        assert!(screen[2].trim().is_empty());
+        assert_eq!(screen[2].trim(), "$ cargo test --locked  · exit 0");
         assert!(animated_status(&screen[11]).starts_with("working"));
         chat.update(Update::Delta {
             item_id: "item".into(),
             text: "done".into(),
         });
         assert!(animated_status(&render(&mut chat, 22, 12)[11]).starts_with("streaming"));
-        chat.update(Update::Finished(Ok("done".into())));
+        finish_reply(&mut chat, "done");
         assert!(render(&mut chat, 22, 12)[11].contains("○ idle"));
     }
 
     #[test]
-    fn commands_share_the_chat_pane_until_their_own_execution_finishes() {
+    fn commands_keep_their_own_status_and_position_after_completion() {
         let mut chat = chat_with_diff();
         chat.draft.insert("test");
         chat.started("turn1".into());
         for (id, command) in [("a", "/bin/zsh -lc 'pwd; ls | wc -l'"), ("b", "cargo test")] {
-            chat.update(Update::CommandStarted {
+            chat.update(Update::Activity {
                 item_id: id.into(),
-                command: command.into(),
+                activity: Activity::Command(command.into()),
+                state: ActivityState::Running,
             });
         }
         for width in [150, 180] {
@@ -1728,18 +1885,88 @@ mod tests {
                 .filter_map(|line| line.trim_start().strip_prefix("$ "))
                 .map(|text| text.split('│').next().unwrap().trim())
                 .collect();
-            assert_eq!(entries, ["pwd", "ls | wc -l", "cargo test"]);
+            assert_eq!(
+                entries,
+                ["pwd", "ls | wc -l  · running", "cargo test  · running"]
+            );
             assert!(animated_status(&screen[17]).starts_with("working · "));
         }
 
-        chat.update(Update::CommandFinished {
-            item_id: "a".into(),
+        chat.update(Update::Activity {
+            item_id: "b".into(),
+            activity: Activity::Command("cargo test".into()),
+            state: ActivityState::Exit(1),
         });
         let screen = render(&mut chat, 180, 18).join("\n");
-        assert!(!screen.contains("$ pwd") && !screen.contains("$ ls"));
-        assert!(screen.contains("$ cargo test"));
-        chat.update(Update::Finished(Ok("done".into())));
-        assert!(!render(&mut chat, 180, 18).join("\n").contains("$ "));
+        assert!(screen.contains("$ ls | wc -l  · running"));
+        assert!(screen.contains("$ cargo test  · exit 1"));
+        chat.update(Update::Activity {
+            item_id: "a".into(),
+            activity: Activity::Command("pwd; ls | wc -l".into()),
+            state: ActivityState::Exit(0),
+        });
+        finish_reply(&mut chat, "done");
+        let screen = render(&mut chat, 180, 18).join("\n");
+        assert_eq!(screen.matches("$ ").count(), 3);
+        assert!(screen.contains("$ ls | wc -l  · exit 0"));
+        assert!(screen.contains("$ cargo test  · exit 1"));
+    }
+
+    #[test]
+    fn interleaved_tools_and_replies_keep_their_own_rows_across_turns() {
+        let mut chat = Chat::default();
+        chat.draft.insert("inspect");
+        chat.started("t1".into());
+        let tool = |id: &str, state| Update::Activity {
+            item_id: id.into(),
+            activity: Activity::Tool("files.read".into()),
+            state,
+        };
+        chat.update(Update::AgentMessage {
+            item_id: Some("p".into()),
+            text: "Checking".into(),
+        });
+        chat.update(tool("a", ActivityState::Running));
+        chat.update(Update::Activity {
+            item_id: "cmd".into(),
+            activity: Activity::Command("pwd".into()),
+            state: ActivityState::Exit(0),
+        });
+        chat.update(tool("b", ActivityState::Running));
+        chat.update(tool("b", ActivityState::Failed));
+        chat.update(Update::Delta {
+            item_id: "reply".into(),
+            text: "Ans".into(),
+        });
+        let screen = render(&mut chat, 80, 24);
+        assert_eq!(screen[2].trim(), "● Checking");
+        assert_eq!(screen[4].trim(), "◆ files.read  · running");
+        assert_eq!(screen[6].trim(), "$ pwd  · exit 0");
+        assert_eq!(screen[8].trim(), "◆ files.read  · failed");
+        assert_eq!(screen[10].trim(), "● Ans");
+        chat.update(tool("a", ActivityState::Completed));
+        finish_reply(&mut chat, "Answer");
+        chat.draft.insert("again");
+        chat.started("t2".into());
+        chat.update(tool("a", ActivityState::Running));
+        chat.update(Update::Delta {
+            item_id: "reply".into(),
+            text: "Partial".into(),
+        });
+        chat.update(Update::Finished(Err(anyhow::anyhow!("aborted"))));
+        let screen = render(&mut chat, 80, 26);
+        assert_eq!(screen[4].trim(), "◆ files.read  · done");
+        assert_eq!(screen[8].trim(), "◆ files.read  · failed");
+        assert_eq!(screen[10].trim(), "● Answer");
+        assert_eq!(screen[14].trim(), "◆ files.read  · interrupted");
+        assert_eq!(screen[16].trim(), "● Partial");
+        assert_eq!(screen[18].trim(), "! aborted");
+        drag(&mut chat, (3, 6), (30, 6));
+        render(&mut chat, 80, 26);
+        assert_eq!(
+            chat.selection.take_pending_copy(),
+            Some(Action::Copy("pwd".into()))
+        );
     }
 
     #[test]
@@ -1779,7 +2006,7 @@ mod tests {
         assert_ne!(buffer[(3, 3)].symbol(), " ");
         assert_eq!(buffer[(1, 10)].symbol(), "❯");
         assert_eq!(buffer[(3, 11)].symbol(), "q");
-        chat.update(Update::Finished(Ok(answer.into())));
+        finish_reply(&mut chat, answer);
         terminal
             .draw(|frame| chat.draw(frame, &session_info(), None))
             .unwrap();
@@ -1803,7 +2030,7 @@ mod tests {
     }
 
     #[test]
-    fn final_answer_replaces_stream_and_preserves_follow_up() {
+    fn agent_items_stream_independently_and_preserve_the_follow_up() {
         let mut chat = Chat::default();
         chat.draft.insert("first question");
         chat.started("turn1".into());
@@ -1813,14 +2040,25 @@ mod tests {
                 text: text.into(),
             });
         }
-        assert_eq!(chat.partial, "ab");
+        let screen = render(&mut chat, 80, 18);
+        assert_eq!(screen[2].trim(), "● checking");
+        assert_eq!(screen[4].trim(), "● ab");
+        chat.update(Update::AgentMessage {
+            item_id: Some("progress".into()),
+            text: "checked".into(),
+        });
+        chat.update(Update::AgentMessage {
+            item_id: Some("answer".into()),
+            text: "abc".into(),
+        });
         chat.draft.insert("follow-up");
         assert_eq!(chat.handle(key(KeyCode::Enter)), Action::None);
         chat.update(Update::Finished(Ok("abc".into())));
-        assert_eq!(chat.messages.len(), 2);
-        assert_eq!(chat.messages[0].1, "first question");
-        assert_eq!(chat.messages[1].1, "abc");
-        assert!(chat.partial.is_empty());
+        let screen = render(&mut chat, 80, 18);
+        assert_eq!(screen[0].trim(), "❯ first question");
+        assert_eq!(screen[2].trim(), "● checked");
+        assert_eq!(screen[4].trim(), "● abc");
+        assert_eq!(screen.join("\n").matches('●').count(), 2);
         assert_eq!(chat.draft.text, "follow-up");
         assert_eq!(chat.handle(key(KeyCode::Enter)), Action::Send);
     }
@@ -1832,7 +2070,7 @@ mod tests {
         chat.started("turn1".into());
         assert_eq!(chat.handle(key(KeyCode::Esc)), Action::Cancel);
         chat.update(Update::Finished(Err(anyhow::anyhow!("aborted"))));
-        assert_eq!(chat.messages.last().unwrap().1, "aborted");
+        assert_eq!(render(&mut chat, 80, 12)[2].trim(), "! aborted");
         assert_eq!(chat.handle(key(KeyCode::Esc)), Action::Quit);
     }
 
@@ -1854,7 +2092,7 @@ mod tests {
         chat.handle(key(KeyCode::PageUp));
         let offset = chat.scroll;
         assert!(offset < chat.bottom);
-        chat.update(Update::Finished(Ok("word ".repeat(140))));
+        finish_reply(&mut chat, &"word ".repeat(140));
         terminal
             .draw(|frame| chat.draw(frame, &session_info(), None))
             .unwrap();
@@ -1867,22 +2105,22 @@ mod tests {
     #[test]
     fn wheel_scrolls_history_without_moving_the_editor_or_footer() {
         let mut chat = Chat::default();
-        chat.messages.push((
+        chat.messages.push(
             Role::Agent,
             (0..60).map(|i| format!("line {i}\n")).collect(),
-        ));
+        );
         chat.draft.insert("keep typing");
         let before = render(&mut chat, 144, 33);
         assert!(before[27].contains("line 59"));
         assert!(before[28].trim().is_empty());
         assert!(before[30].contains("❯ keep typing"));
-        chat.handle(wheel(MouseEventKind::ScrollUp, 42, 12));
+        chat.handle(mouse(MouseEventKind::ScrollUp, 42, 12));
         let after = render(&mut chat, 144, 33);
         assert_eq!(chat.scroll, chat.bottom - 1);
         assert_ne!(before[0], after[0]);
         assert_eq!(before[29..], after[29..]);
-        chat.handle(wheel(MouseEventKind::ScrollDown, 42, 12));
-        chat.handle(wheel(MouseEventKind::ScrollDown, 42, 12));
+        chat.handle(mouse(MouseEventKind::ScrollDown, 42, 12));
+        chat.handle(mouse(MouseEventKind::ScrollDown, 42, 12));
         assert_eq!(chat.scroll, chat.bottom);
         assert_eq!(render(&mut chat, 144, 33), before);
     }
@@ -1948,7 +2186,7 @@ mod tests {
         let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
         for finished in [false, true] {
             if finished {
-                chat.update(Update::Finished(Ok(text.into())));
+                finish_reply(&mut chat, text);
             }
             terminal
                 .draw(|f| chat.draw(f, &session_info(), None))
@@ -1993,7 +2231,7 @@ mod tests {
     fn stacked_diff_grows_on_focus_without_moving_the_draft() {
         let mut chat = chat_with_diff();
         chat.messages
-            .push((Role::Agent, "history\n".repeat(30) + "latest reply"));
+            .push(Role::Agent, "history\n".repeat(30) + "latest reply");
         chat.draft.insert("first\nsecond\nthird");
         let before = render(&mut chat, 120, 32);
         assert_eq!(chat.diff_area, Rect::new(1, 0, 118, 2));
@@ -2026,7 +2264,7 @@ mod tests {
     #[test]
     fn resizing_switches_between_stacked_wide_and_single_pane_views() {
         let mut chat = chat_with_diff();
-        chat.messages.push((Role::Agent, "reply".into()));
+        chat.messages.push(Role::Agent, "reply".into());
         chat.draft.insert("draft");
         render(&mut chat, 179, 24);
         assert_eq!(chat.diff_area.width, 177);
@@ -2150,7 +2388,7 @@ mod tests {
         chat.handle(key(KeyCode::Tab));
         chat.handle(key(KeyCode::Right));
         chat.handle(key(KeyCode::Tab));
-        chat.messages.push((Role::Agent, "history\n".repeat(50)));
+        chat.messages.push(Role::Agent, "history\n".repeat(50));
         for (w, h, x, y) in [(120, 18, 80, 6), (80, 24, 12, 5), (180, 24, 100, 6)] {
             let before = render(&mut chat, w, h);
             assert!(
@@ -2159,7 +2397,7 @@ mod tests {
                     .ends_with("(openai) gpt-5.5")
             );
             let offset = chat.scroll;
-            chat.handle(wheel(MouseEventKind::ScrollDown, x, y));
+            chat.handle(mouse(MouseEventKind::ScrollDown, x, y));
             let after = render(&mut chat, w, h);
             assert_ne!(before[y as usize], after[y as usize]);
             assert_eq!(chat.scroll, offset);
@@ -2167,7 +2405,7 @@ mod tests {
             chat.handle(key(KeyCode::Tab));
             render(&mut chat, w, h);
             let focused_offset = chat.scroll;
-            chat.handle(wheel(MouseEventKind::ScrollUp, 12, h - 5));
+            chat.handle(mouse(MouseEventKind::ScrollUp, 12, h - 5));
             assert_eq!(chat.scroll, focused_offset - 1);
             assert!(chat.diff.focused);
             chat.handle(key(KeyCode::Esc));

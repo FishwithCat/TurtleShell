@@ -45,6 +45,10 @@ pub(super) struct Menu {
 }
 
 impl Chat {
+    pub(super) fn slash_open(&self) -> bool {
+        !self.candidates().is_empty()
+    }
+
     fn candidates(&self) -> Vec<Command> {
         let query = &self.draft.text;
         if self.slash.dismissed
