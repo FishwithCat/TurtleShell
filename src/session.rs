@@ -522,8 +522,11 @@ impl Session {
                 }
                 Input::Image(png) => {
                     ensure!(
-                        self.thread.deepseek.is_none(),
-                        "This model accepts text only. Press Ctrl+P to select a model that supports images."
+                        self.thread.deepseek.is_none()
+                            || deepseek::input_modalities(&self.info().model).contains(&"image"),
+                        "{} accepts text only. Press Ctrl+P to switch to {} for images.",
+                        self.info().model,
+                        deepseek::FLASH
                     );
                     // Portable history may be replayed to a different provider.
                     history.push_str("[Image]");

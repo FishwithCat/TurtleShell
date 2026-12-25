@@ -209,6 +209,70 @@ echo '{"id":7,"error":{"code":-32600,"message":"no active turn"}}'
 }
 
 #[tokio::test]
+async fn deepseek_accepts_images_after_switching_from_pro_to_flash() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut session = connect(
+        &dir,
+        r#"
+receive
+echo '{"id":3,"result":{"defaultProviderId":"openai","data":[{"id":"deepseek"}]}}'
+receive
+echo '{"id":4,"result":{"thread":{"id":"b"},"modelProvider":"deepseek","model":"deepseek-v4-pro"}}'
+receive
+echo '{"id":5,"result":{}}'
+receive
+echo '{"id":6,"result":{}}'
+receive
+echo '{"id":7,"result":{"turn":{"id":"1"}}}'
+"#,
+    )
+    .await;
+    session
+        .set_model(choose("deepseek", "deepseek-v4-pro"), None)
+        .await
+        .unwrap();
+    let sent = requests(&dir);
+    let path = sent[4]["params"]["config"]["model_catalog_json"]
+        .as_str()
+        .unwrap();
+    let catalog: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    let modalities = |slug: &str| {
+        &catalog["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["slug"] == slug)
+            .unwrap()["input_modalities"]
+    };
+    assert_eq!(modalities("deepseek-flash"), &json!(["text", "image"]));
+    assert_eq!(modalities("deepseek-v4-pro"), &json!(["text"]));
+
+    let error = session
+        .start_turn_with_inputs(vec![Input::Image(b"private")])
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("deepseek-flash"));
+    assert!(session.history.is_empty());
+    session
+        .set_model(choose("deepseek", "deepseek-flash"), None)
+        .await
+        .unwrap();
+    session
+        .start_turn_with_inputs(vec![Input::Image(b"first")])
+        .await
+        .unwrap();
+    session.shutdown().await.unwrap();
+
+    let sent = requests(&dir);
+    assert_eq!(sent[6]["method"], "thread/settings/update");
+    assert_eq!(sent[7]["method"], "turn/start");
+    assert_eq!(
+        sent[7]["params"]["input"],
+        json!([{"type":"image","url":"data:image/png;base64,Zmlyc3Q="}])
+    );
+}
+
+#[tokio::test]
 async fn chat_receives_each_message_and_call_but_replay_keeps_the_final_answer() {
     let dir = tempfile::tempdir().unwrap();
     let mut session = connect(&dir, "").await;
@@ -296,11 +360,6 @@ echo '{"id":14,"result":{"turn":{"id":"3"}}}'
         .await
         .unwrap();
     assert_eq!(session.info().provider.as_deref(), Some("deepseek"));
-    let error = session
-        .start_turn_with_inputs(vec![Input::Image(b"private")])
-        .await
-        .unwrap_err();
-    assert!(error.to_string().contains("text only"));
     let models = Session::default_models(&mut session.client, session.default_provider.as_deref())
         .await
         .unwrap();

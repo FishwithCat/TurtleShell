@@ -9,10 +9,18 @@ use tempfile::NamedTempFile;
 use super::{Client, Effort, Model, field};
 
 pub const ID: &str = "deepseek";
+pub const FLASH: &str = "deepseek-flash";
 const MODELS: [(&str, &str); 2] = [
-    ("deepseek-flash", "Fast replies for everyday coding"),
+    (FLASH, "Fast replies for everyday coding and image analysis"),
     ("deepseek-v4-pro", "Complex coding and reasoning"),
 ];
+
+pub fn input_modalities(model: &str) -> &'static [&'static str] {
+    match model {
+        FLASH => &["text", "image"],
+        _ => &["text"],
+    }
+}
 
 pub fn is_model(name: &str) -> bool {
     MODELS.iter().any(|(slug, _)| name == *slug)
@@ -54,7 +62,7 @@ fn catalog() -> Result<NamedTempFile> {
             "shell_type":"shell_command", "apply_patch_tool_type":"freeform",
             "supports_parallel_tool_calls":true, "experimental_supported_tools":[],
             "truncation_policy":{"mode":"tokens","limit":10000},
-            "input_modalities":["text"], "support_verbosity":true,
+            "input_modalities":input_modalities(&m.name), "support_verbosity":true,
             "supports_reasoning_summaries":true, "default_reasoning_summary":"none",
             "base_instructions":"You are a coding assistant in a shared workspace. Follow the user's instructions, respect project guidance and permissions, and verify your changes."
         })
