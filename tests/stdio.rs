@@ -292,3 +292,55 @@ fi
     assert!(String::from_utf8_lossy(&output.stderr).contains("Unsupported reasoning effort"));
     assert!(requests.iter().all(|r| r["method"] != "turn/start"));
 }
+
+#[test]
+fn permission_flags_apply_before_the_first_prompt() {
+    let server = r#"
+echo '{"id":2,"result":{"thread":{"id":"t"},"model":"demo"}}'
+receive
+echo '{"id":3,"result":{}}'
+receive
+echo '{"id":4,"result":{"turn":{"id":"a"}}}'
+echo '{"method":"item/completed","params":{"threadId":"t","turnId":"a","item":{"type":"agentMessage","text":"done"}}}'
+echo '{"method":"turn/completed","params":{"threadId":"t","turn":{"id":"a","status":"completed"}}}'
+"#;
+    for (args, sandbox, approval) in [
+        (&["--allow-all"][..], "dangerFullAccess", "never"),
+        (&["--permissions", "allow-all"], "dangerFullAccess", "never"),
+        (&["--permissions", "read-only"], "readOnly", "never"),
+        (
+            &["--permissions", "workspace"],
+            "workspaceWrite",
+            "on-request",
+        ),
+    ] {
+        let (output, messages) = run_with_args(server, None, args);
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(output.stdout, b"done\n");
+        assert_eq!(messages[3]["method"], "thread/settings/update");
+        assert_eq!(
+            messages[3]["params"],
+            json!({
+                "threadId":"t", "sandboxPolicy":{"type":sandbox}, "approvalPolicy":approval
+            })
+        );
+        assert_eq!(messages[4]["method"], "turn/start");
+    }
+}
+
+#[test]
+fn rejected_permissions_stop_the_prompt() {
+    let (output, messages) = run_with_args(
+        r#"
+echo '{"id":2,"result":{"thread":{"id":"t"},"model":"demo"}}'
+receive
+echo '{"id":3,"error":{"code":-32600,"message":"disallowed by policy"}}'
+if receive; then exit 2; fi
+"#,
+        None,
+        &["--allow-all"],
+    );
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("disallowed by policy"));
+    assert!(messages.iter().all(|m| m["method"] != "turn/start"));
+}

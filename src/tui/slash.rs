@@ -15,7 +15,7 @@ struct Command {
     action: Action,
 }
 
-const COMMANDS: [Command; 3] = [
+const COMMANDS: [Command; 4] = [
     Command {
         name: "/model",
         description: "Choose a model",
@@ -25,6 +25,11 @@ const COMMANDS: [Command; 3] = [
         name: "/effort",
         description: "Set reasoning effort",
         action: Action::ChooseModel,
+    },
+    Command {
+        name: "/permissions",
+        description: "Choose an access level",
+        action: Action::ChoosePermissions,
     },
     Command {
         name: "/new",
@@ -116,7 +121,7 @@ impl Chat {
             ListState::default().with_selected(Some(self.slash.selected % commands.len()));
         let rows = commands.iter().map(|c| {
             Line::from(vec![
-                format!("{:10}", c.name).fg(T.accent).bold(),
+                format!("{:14}", c.name).fg(T.accent).bold(),
                 c.description.fg(T.muted),
             ])
         });

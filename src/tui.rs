@@ -27,7 +27,7 @@ use crate::{
     credentials::{self, Secret},
     prompt::{Prompt, Reply},
     rpc::RequestId,
-    session::{MissingKey, Selection, SessionInfo},
+    session::{MissingKey, Permissions, Selection, SessionInfo},
 };
 
 mod command;
@@ -35,11 +35,13 @@ mod diff_view;
 mod draft;
 mod markdown;
 mod model_picker;
+mod picker;
 mod slash;
 mod theme;
 use diff_view::DiffView;
 use draft::Draft;
 use model_picker::ModelPicker;
+use picker::Picker;
 use theme::THEME as T;
 
 // Single-prompt mode normally uses echoed terminal input. Keep secrets off screen.
@@ -193,8 +195,23 @@ async fn chat_loop<F: Future<Output = Result<Session>>>(
             Action::ChooseModel => {
                 let models = session.models().await;
                 match models.and_then(|models| ModelPicker::new(models, session.info())) {
-                    Ok(picker) => chat.picker = Some(picker),
+                    Ok(picker) => chat.picker = Some(Picker::Model(picker)),
                     Err(error) => chat.error(error),
+                }
+            }
+            Action::ChoosePermissions => {
+                chat.picker = Some(Picker::Permissions(
+                    session.info().permissions.unwrap_or(Permissions::ReadOnly),
+                ));
+            }
+            Action::CyclePermissions => {
+                action =
+                    Action::ApplyPermissions(Permissions::next_after(session.info().permissions));
+                continue;
+            }
+            Action::ApplyPermissions(mode) => {
+                if let Err(error) = session.set_permissions(mode).await {
+                    chat.error(error);
                 }
             }
             Action::ApplyModel(selection) => {
@@ -319,7 +336,7 @@ impl Role {
 struct Chat {
     diff: DiffView,
     diff_area: Rect,
-    picker: Option<ModelPicker>,
+    picker: Option<Picker>,
     messages: Vec<(Role, String)>,
     draft: Draft,
     slash: slash::Menu,
@@ -344,6 +361,9 @@ enum Action {
     None,
     Send,
     ChooseModel,
+    ChoosePermissions,
+    CyclePermissions,
+    ApplyPermissions(Permissions),
     New,
     ApplyModel(Selection),
     Respond(RequestId, Reply),
@@ -392,6 +412,9 @@ impl Chat {
             Action::New => "new chat queued · Esc cancel · connecting…",
             Action::Send => "message queued · Esc cancel · connecting…",
             Action::ChooseModel => "model picker queued · Esc cancel · connecting…",
+            Action::ChoosePermissions | Action::CyclePermissions => {
+                "permissions queued · Esc cancel · connecting…"
+            }
             _ => "connecting…",
         };
         let elapsed = self.elapsed();
@@ -431,7 +454,7 @@ impl Chat {
             if !self.prompts.is_empty() {
                 self.scroll_text(code);
             } else if let Some(picker) = &mut self.picker {
-                picker.navigate(code);
+                picker.handle(code);
             } else if self.diff_area.contains(pointer) {
                 self.diff.handle_scroll(code);
             } else {
@@ -449,7 +472,12 @@ impl Chat {
             }
             Event::Key(key) if key.kind != KeyEventKind::Release => {
                 let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-                match key.code {
+                // Terminals can report Shift+Tab as either BackTab or a modified Tab.
+                let code = match key.code {
+                    KeyCode::Tab if key.modifiers.contains(KeyModifiers::SHIFT) => KeyCode::BackTab,
+                    code => code,
+                };
+                match code {
                     KeyCode::Char('c' | 'd') if ctrl => return Action::Quit,
                     code if let Some(picker) = &mut self.picker => {
                         if let Some(action) = picker.handle(code) {
@@ -466,6 +494,14 @@ impl Chat {
                         if let Some(action) = self.slash_key(code) =>
                     {
                         return action;
+                    }
+                    KeyCode::BackTab if !self.diff.focused => {
+                        if self.turn_id.is_none()
+                            && key.kind == KeyEventKind::Press
+                            && KeyModifiers::SHIFT.contains(key.modifiers)
+                        {
+                            return Action::CyclePermissions;
+                        }
                     }
                     KeyCode::Tab | KeyCode::BackTab => self.diff.toggle_focus(),
                     code if self.diff.focused => self.diff.handle(code),
@@ -795,6 +831,22 @@ impl Chat {
                 left.push_span(timer.fg(T.muted));
             }
         }
+        if let Some(mode) = info.permissions {
+            let label = mode.label();
+            let budget = width.saturating_sub(left.width() + 1);
+            if label.width() + 3 + self.footer_actions(budget, hidden_diff).width() <= budget {
+                left.push_span(" · ");
+                left.push_span(
+                    label
+                        .fg(if mode == Permissions::AllowAll {
+                            T.warning
+                        } else {
+                            T.accent
+                        })
+                        .bold(),
+                );
+            }
+        }
         let cwd = display_path(&info.cwd, std::env::home_dir().as_deref());
         let cwd = cwd.to_string_lossy();
         let path = Line::from(plain_text(&cwd)).fg(T.muted);
@@ -853,12 +905,17 @@ impl Chat {
             && self.prompts.is_empty()
             && !self.diff.focused
             && self.picker.is_none()
-            && right.width() + "Ctrl+P model/effort · ".width() <= remaining
         {
-            right.spans.splice(
-                ..0,
-                ["Ctrl+P".fg(Color::Reset).bold(), " model/effort · ".into()],
-            );
+            for (key, label) in [
+                ("Shift+Tab", " permissions · "),
+                ("Ctrl+P", " model/effort · "),
+            ] {
+                if right.width() + key.width() + label.width() <= remaining {
+                    right
+                        .spans
+                        .splice(..0, [key.fg(Color::Reset).bold(), label.into()]);
+                }
+            }
         }
 
         let [state, directory, name] = Layout::horizontal([
@@ -1041,6 +1098,7 @@ mod tests {
 
     fn session_info() -> SessionInfo {
         SessionInfo {
+            permissions: None,
             model: "gpt-5.5".into(),
             effort: None,
             provider: Some("openai".into()),
@@ -1080,6 +1138,89 @@ mod tests {
         chat.handle(key(KeyCode::Char('/')));
         assert!(!render(&mut chat, 80, 12).join("\n").contains("❯ /model"));
         assert_eq!(chat.handle(key(KeyCode::Esc)), Action::Cancel);
+    }
+
+    #[test]
+    fn shift_tab_cycles_permissions_in_picker_order_and_keeps_the_draft() {
+        use Permissions::*;
+        assert_eq!(Permissions::next_after(None), ReadOnly);
+        assert_eq!(Permissions::next_after(Some(ReadOnly)), Workspace);
+        assert_eq!(Permissions::next_after(Some(Workspace)), AllowAll);
+        assert_eq!(Permissions::next_after(Some(AllowAll)), ReadOnly);
+
+        let mut chat = Chat::default();
+        chat.draft.insert("unsent");
+        for shortcut in [
+            key(KeyCode::BackTab),
+            Event::Key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT)),
+            Event::Key(KeyEvent::new(KeyCode::Tab, KeyModifiers::SHIFT)),
+        ] {
+            assert_eq!(chat.handle(shortcut), Action::CyclePermissions);
+            assert_eq!(chat.draft.text, "unsent");
+            assert!(!chat.diff.focused && chat.picker.is_none());
+        }
+        assert!(render(&mut chat, 120, 12)[11].contains("Shift+Tab permissions"));
+        chat.started("busy".into());
+        assert_eq!(chat.handle(key(KeyCode::BackTab)), Action::None);
+    }
+
+    #[test]
+    fn shift_tab_respects_menus_and_diff_focus() {
+        let mut chat = Chat::default();
+        chat.draft.insert("/");
+        assert_eq!(chat.handle(key(KeyCode::BackTab)), Action::None);
+        assert!(render(&mut chat, 80, 12).join("\n").contains("❯ /new"));
+        chat.picker = Some(Picker::Permissions(Permissions::Workspace));
+        assert_eq!(chat.handle(key(KeyCode::BackTab)), Action::None);
+        assert_eq!(chat.handle(key(KeyCode::Esc)), Action::None);
+        let mut chat = chat_with_diff();
+        assert_eq!(chat.handle(key(KeyCode::BackTab)), Action::CyclePermissions);
+        assert!(!chat.diff.focused);
+        chat.handle(key(KeyCode::Tab));
+        assert!(chat.diff.focused);
+        assert_eq!(chat.handle(key(KeyCode::BackTab)), Action::None);
+        assert!(!chat.diff.focused);
+    }
+
+    #[test]
+    fn permissions_picker_is_local_and_only_applies_on_enter() {
+        let mut chat = Chat::default();
+        chat.draft.insert("/permissions");
+        assert_eq!(chat.handle(key(KeyCode::Enter)), Action::ChoosePermissions);
+        assert!(chat.draft.text.is_empty());
+        chat.picker = Some(Picker::Permissions(Permissions::ReadOnly));
+        let screen = render(&mut chat, 80, 12).join("\n");
+        assert!(
+            screen.contains("❯ Read only")
+                && screen.contains("No sandbox")
+                && !screen.contains("Default")
+        );
+        chat.handle(key(KeyCode::Down));
+        assert!(render(&mut chat, 22, 7).join("\n").contains("❯ Workspace"));
+        assert_eq!(chat.handle(key(KeyCode::Esc)), Action::None);
+        assert!(chat.picker.is_none());
+        chat.picker = Some(Picker::Permissions(Permissions::ReadOnly));
+        chat.handle(key(KeyCode::End));
+        assert_eq!(
+            chat.handle(key(KeyCode::Enter)),
+            Action::ApplyPermissions(Permissions::AllowAll)
+        );
+        assert!(chat.picker.is_none());
+
+        let mut info = session_info();
+        info.permissions = Some(Permissions::AllowAll);
+        let mut terminal = Terminal::new(TestBackend::new(80, 12)).unwrap();
+        terminal
+            .draw(|frame| chat.draw(frame, &info, None))
+            .unwrap();
+        let footer: String = terminal.backend().buffer().content[80 * 11..]
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(footer.contains("Allow All"));
+        chat.started("busy".into());
+        chat.draft.insert("/permissions");
+        assert_eq!(chat.handle(key(KeyCode::Enter)), Action::None);
     }
 
     #[test]
@@ -1290,7 +1431,7 @@ mod tests {
         })
     }
 
-    fn model_picker() -> ModelPicker {
+    fn model_picker() -> Picker {
         let mut models: Vec<crate::session::Model> = serde_json::from_value(serde_json::json!([
             {"model":"fixed"},
             {"model":"gpt-5.5","defaultReasoningEffort":"low","supportedReasoningEfforts":[
@@ -1306,7 +1447,7 @@ mod tests {
         for model in &mut models {
             model.provider = info.provider.clone();
         }
-        ModelPicker::new(models, &info).unwrap()
+        Picker::Model(ModelPicker::new(models, &info).unwrap())
     }
 
     #[test]
@@ -1346,7 +1487,9 @@ mod tests {
         .unwrap();
         models[0].provider = Some("deepseek".into());
         models[1].provider = Some("openai".into());
-        chat.picker = Some(ModelPicker::new(models, &session_info()).unwrap());
+        chat.picker = Some(Picker::Model(
+            ModelPicker::new(models, &session_info()).unwrap(),
+        ));
         assert_eq!(render(&mut chat, 80, 16).join("\n").matches('✓').count(), 1);
         chat.handle(key(KeyCode::Up));
         assert_eq!(
@@ -2064,11 +2207,9 @@ mod tests {
         let mut chat = Chat::default();
         let before = render(&mut chat, 120, 24);
         refresh(&mut chat, &mut stream).await;
-        for code in [KeyCode::Tab, KeyCode::BackTab] {
-            chat.handle(key(code));
-            assert_eq!(render(&mut chat, 120, 24), before);
-            assert!(!chat.diff.focused && chat.diff_area.is_empty());
-        }
+        assert_eq!(chat.handle(key(KeyCode::Tab)), Action::None);
+        assert_eq!(render(&mut chat, 120, 24), before);
+        assert!(!chat.diff.focused && chat.diff_area.is_empty());
         crate::diff::tests::init_repo(dir.path());
         refresh(&mut chat, &mut stream).await;
         assert!(render(&mut chat, 120, 24)[23].contains("Working tree clean"));

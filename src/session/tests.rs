@@ -288,3 +288,101 @@ echo '{"id":10,"result":{}}'
     );
     assert_eq!(items[1]["content"][0]["text"], "latest request");
 }
+
+#[tokio::test]
+async fn permission_changes_preserve_history_and_follow_new_chats() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut session = connect(&dir, r#"
+receive
+echo '{"id":3,"result":{}}'
+receive
+echo '{"id":4,"error":{"code":-32600,"message":"refused"}}'
+receive
+echo '{"id":5,"result":{"thread":{"id":"fresh"},"modelProvider":"openai","model":"gpt","activePermissionProfile":{"id":"custom"},"sandbox":{"type":"readOnly"},"approvalPolicy":"untrusted"}}'
+receive
+echo '{"id":6,"result":{}}'
+receive
+echo '{"id":7,"result":{}}'
+"#).await;
+    session.history.begin("question".into());
+    session.history.finish("answer");
+    session
+        .set_permissions(Permissions::Workspace)
+        .await
+        .unwrap();
+    assert!(
+        session
+            .set_permissions(Permissions::AllowAll)
+            .await
+            .is_err()
+    );
+    assert_eq!(session.info().permissions, Some(Permissions::Workspace));
+    assert_eq!(session.history.items().len(), 2);
+    session.new_chat().await.unwrap();
+    assert_eq!(session.info().permissions, Some(Permissions::Workspace));
+    session.shutdown().await.unwrap();
+
+    let r = requests(&dir);
+    assert_eq!(r[3]["params"]["threadId"], "a");
+    assert_eq!(r[4]["params"]["threadId"], "a");
+    assert_eq!(r[6]["params"]["threadId"], "fresh");
+    assert_eq!(
+        r[6]["params"]["sandboxPolicy"],
+        r[3]["params"]["sandboxPolicy"]
+    );
+    assert_eq!(r[7]["method"], "thread/unsubscribe");
+}
+
+#[tokio::test]
+async fn allow_all_follows_provider_switches() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut session = connect(&dir, r#"
+receive
+echo '{"id":3,"result":{}}'
+receive
+echo '{"id":4,"result":{"defaultProviderId":"openai","data":[{"id":"deepseek"}]}}'
+receive
+echo '{"id":5,"result":{"thread":{"id":"b","modelProvider":"deepseek"},"model":"deepseek-flash","approvalPolicy":"on-request","sandbox":{"type":"workspaceWrite","writableRoots":["/extra"]}}}'
+receive
+echo '{"id":6,"result":{}}'
+receive
+echo '{"id":7,"result":{}}'
+"#).await;
+    session
+        .set_permissions(Permissions::AllowAll)
+        .await
+        .unwrap();
+    session
+        .set_model(choose("deepseek", "deepseek-flash"), None)
+        .await
+        .unwrap();
+    assert_eq!(session.info().permissions, Some(Permissions::AllowAll));
+    session.shutdown().await.unwrap();
+    let r = requests(&dir);
+    assert_eq!(
+        r[6]["params"],
+        json!({
+            "threadId":"b","sandboxPolicy":{"type":"dangerFullAccess"},"approvalPolicy":"never"
+        })
+    );
+}
+
+#[tokio::test]
+async fn reported_permissions_are_displayed_without_overriding_new_thread_defaults() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut session = connect(&dir, r#"
+receive
+echo '{"id":3,"result":{"thread":{"id":"b"},"modelProvider":"openai","model":"gpt","sandbox":{"type":"readOnly"},"approvalPolicy":"on-request"}}'
+receive
+echo '{"id":4,"result":{}}'
+"#).await;
+    session.notification("thread/settings/updated", &json!({
+        "threadId":"a",
+        "threadSettings":{"model":"gpt","sandboxPolicy":{"type":"dangerFullAccess"},"approvalPolicy":"never"}
+    }), None).unwrap();
+    assert_eq!(session.info().permissions, Some(Permissions::AllowAll));
+    session.new_chat().await.unwrap();
+    assert_eq!(session.info().permissions, Some(Permissions::ReadOnly));
+    session.shutdown().await.unwrap();
+    assert_eq!(requests(&dir)[4]["method"], "thread/unsubscribe");
+}

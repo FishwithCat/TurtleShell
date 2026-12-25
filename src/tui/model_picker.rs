@@ -87,17 +87,11 @@ impl ModelPicker {
     }
 
     pub fn draw(&self, frame: &mut Frame, area: Rect, info: &SessionInfo) {
-        let centered = |width: u16, height: u16| {
-            let width = area.width.min(width);
-            let height = area.height.min(height);
-            Rect::new(
-                area.x + (area.width - width) / 2,
-                area.y + (area.height - height) / 2,
-                width,
-                height,
-            )
-        };
-        let panel = centered(100, (self.models.len() + 6).min(u16::MAX as usize) as u16);
+        let panel = super::picker::centered(
+            area,
+            100,
+            (self.models.len() + 6).min(u16::MAX as usize) as u16,
+        );
         let (width, height) = (panel.width, panel.height);
         let title = if width >= 30 {
             " Model and reasoning effort "

@@ -121,6 +121,8 @@ Use the mouse wheel or trackpad to scroll the pane under the pointer without cha
 | Tab | Complete a command when suggestions are open, otherwise switch between chat and the diff |
 | Enter in chat | Send your message |
 | Ctrl+P in idle chat | Choose the model and reasoning effort |
+| Shift+Tab in idle chat | Cycle through permission levels without opening the picker |
+| `/permissions` in idle chat | Choose Read only, Workspace or Allow All |
 | `/new` in idle chat | Start a fresh conversation with the selected model |
 | Ctrl+J | Insert a newline |
 | Left / Right, Home / End | Move the cursor in chat |
@@ -144,6 +146,26 @@ printf 'Explain ownership in Rust.\n' | tsh
 A prompt argument takes precedence over piped text. With a terminal attached, TurtleShell can still read replies to tool requests.
 
 ## Tools and permissions
+
+Press **Shift+Tab** in idle chat to switch immediately from **Read only → Workspace → Allow All → Read only**. Your draft stays in place. If the current policy is unrecognized, the first press selects Read only. With command suggestions open, Shift+Tab moves to the previous suggestion.
+
+Type **`/permissions`** while chat is idle. Use **↑ / ↓** to choose a level, **Enter** to apply it to subsequent messages or **Esc** to cancel. The check mark shows the current level when Codex reports a matching policy. The footer shows the level when space allows.
+
+| Level | Command-line option | Access |
+| --- | --- | --- |
+| Read only | `--permissions read-only` | Read files. Codex blocks writes and network access for sandboxed commands without requesting escalation. |
+| Workspace | `--permissions workspace` | Edit workspace files. Codex can request approval for broader access, including network access. |
+| Allow All | `--allow-all` or `--permissions allow-all` | Disable the Codex sandbox and command approval prompts. Commands can access the network and modify files outside the workspace. |
+
+Put the option before the prompt, or omit the prompt to start a chat.
+
+```sh
+tsh --permissions read-only "Review the latest changes."
+tsh --permissions workspace
+tsh --allow-all
+```
+
+Without an option, TurtleShell uses the permissions supplied by Codex. A selection lasts for this run, including `/new` and provider switches. It leaves your Codex configuration unchanged. **Use Allow All only for trusted tasks.** Managed policies still apply. TurtleShell never automatically answers questions, forms or identity checks.
 
 TurtleShell uses the tools offered by the local Codex CLI for your model, account, and configuration. These can include shell commands, patches, web search, image tools, skills, plugins, apps, MCP servers, and subagents. Codex applies its project trust, hooks, sandbox, and approval policies. The single-line footer shows the status and working directory on the left and the model and configured reasoning effort on the right. Your home directory appears as `~`. Long paths shorten from the left. The footer reserves space for actions such as `Esc cancel` before the model, path and provider.
 

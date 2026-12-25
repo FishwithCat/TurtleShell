@@ -32,6 +32,26 @@ pub struct SessionInfo {
     pub effort: Option<String>,
     pub provider: Option<String>,
     pub cwd: PathBuf,
+    pub permissions: Option<Permissions>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum Permissions {
+    ReadOnly,
+    #[value(alias = "workspace-write")]
+    Workspace,
+    AllowAll,
+}
+
+impl Permissions {
+    fn from_policy(sandbox: &Value, approval: &Value) -> Option<Self> {
+        match sandbox["type"].as_str()? {
+            "readOnly" if sandbox["networkAccess"] != true => Some(Self::ReadOnly),
+            "workspaceWrite" if sandbox["networkAccess"] != true => Some(Self::Workspace),
+            "dangerFullAccess" if approval == "never" => Some(Self::AllowAll),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -82,6 +102,8 @@ pub struct Session {
     client: Client,
     thread: Thread,
     default_provider: Option<String>,
+    // Only replay explicit selections. Inherited profiles may have additional restrictions.
+    permission_override: Option<Permissions>,
     history: History,
     answer: Option<String>,
     patches: HashMap<(String, String), Vec<FileUpdateChange>>,
@@ -92,12 +114,17 @@ impl Session {
         cwd: PathBuf,
         model: Option<String>,
         effort: Option<String>,
+        permissions: Option<Permissions>,
         interactive: bool,
         input: Option<&Secret>,
     ) -> Result<Self> {
         // Let Codex inherit the working directory. An explicit thread/start cwd can grant trust.
         let client = Client::start(&cwd, interactive).await?;
-        Self::connect(client, cwd, model, effort, input).await
+        let mut session = Self::connect(client, cwd, model, effort, input).await?;
+        if let Some(mode) = permissions {
+            session.set_permissions(mode).await?;
+        }
+        Ok(session)
     }
 
     async fn connect(
@@ -131,6 +158,7 @@ impl Session {
             client,
             thread,
             default_provider,
+            permission_override: None,
             history: History::default(),
             answer: None,
             patches: HashMap::new(),
@@ -164,6 +192,14 @@ impl Session {
 
     pub fn info(&self) -> &SessionInfo {
         &self.thread.info
+    }
+
+    pub async fn set_permissions(&mut self, permissions: Permissions) -> Result<()> {
+        self.thread
+            .set_permissions(&mut self.client, permissions)
+            .await?;
+        self.permission_override = Some(permissions);
+        Ok(())
     }
 
     async fn active_models(&mut self) -> Result<Vec<Model>> {
@@ -248,7 +284,7 @@ impl Session {
         input: Option<&Secret>,
         replay: bool,
     ) -> Result<()> {
-        let (candidate, mut replacement) = Thread::start(
+        let (mut candidate, mut replacement) = Thread::start(
             &mut self.client,
             self.thread.info.cwd.clone(),
             selection.provider.as_deref(),
@@ -257,6 +293,14 @@ impl Session {
             input,
         )
         .await?;
+
+        let target = replacement.as_mut().unwrap_or(&mut self.client);
+        if let Some(mode) = self.permission_override
+            && let Err(error) = candidate.set_permissions(target, mode).await
+        {
+            candidate.unsubscribe(target).await;
+            return Err(error);
+        }
 
         if replay && self.history.needs_summary() {
             let input = self.history.summary_input();
@@ -380,6 +424,10 @@ impl Session {
         match method {
             "thread/settings/updated" if p["threadId"] == self.thread.id => {
                 let settings = &p["threadSettings"];
+                if let Some(sandbox) = settings.get("sandboxPolicy") {
+                    self.thread.info.permissions =
+                        Permissions::from_policy(sandbox, &settings["approvalPolicy"]);
+                }
                 self.thread.info.model = field(settings, "model")?.to_owned();
                 self.thread.info.effort = settings["effort"].as_str().map(str::to_owned);
                 Ok(None)
@@ -483,6 +531,22 @@ impl SessionInfo {
 }
 
 impl Thread {
+    async fn set_permissions(&mut self, client: &mut Client, mode: Permissions) -> Result<()> {
+        let (sandbox, approval) = match mode {
+            Permissions::ReadOnly => ("readOnly", "never"),
+            Permissions::Workspace => ("workspaceWrite", "on-request"),
+            Permissions::AllowAll => ("dangerFullAccess", "never"),
+        };
+        let params = json!({
+            "threadId": self.id,
+            "sandboxPolicy": {"type": sandbox},
+            "approvalPolicy": approval,
+        });
+        client.call("thread/settings/update", params).await?;
+        self.info.permissions = Some(mode);
+        Ok(())
+    }
+
     fn needs_deepseek_setup(&self, model: &str) -> bool {
         self.deepseek.is_none()
             && self.info.provider.as_deref() == Some(deepseek::ID)
@@ -521,6 +585,10 @@ impl Thread {
         let response = client.call("thread/start", params).await?;
         let thread_id = field(&response["thread"], "id")?.to_owned();
         let info = SessionInfo {
+            permissions: Permissions::from_policy(
+                &response["sandbox"],
+                &response["approvalPolicy"],
+            ),
             cwd: response["cwd"].as_str().map(PathBuf::from).unwrap_or(cwd),
             model: field(&response, "model")?.into(),
             effort: response["reasoningEffort"].as_str().map(str::to_owned),

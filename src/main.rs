@@ -10,7 +10,7 @@ mod rpc;
 mod session;
 mod tui;
 
-use session::{Session, Update};
+use session::{Permissions, Session, Update};
 
 #[derive(Parser)]
 #[command(
@@ -34,6 +34,16 @@ struct Args {
     )]
     effort: Option<String>,
 
+    #[arg(long, value_enum, help = "Set permissions for this run")]
+    permissions: Option<Permissions>,
+
+    #[arg(
+        long,
+        conflicts_with = "permissions",
+        help = "Allow unrestricted file and network access without Codex approval prompts"
+    )]
+    allow_all: bool,
+
     #[arg(
         trailing_var_arg = true,
         help = "Run one prompt and exit. Omit to open chat or read a piped prompt"
@@ -55,6 +65,11 @@ fn read_prompt(words: &[String], mut stdin: impl Read) -> Result<String> {
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
     let args = Args::parse();
+    let permissions = if args.allow_all {
+        Some(Permissions::AllowAll)
+    } else {
+        args.permissions
+    };
     let cwd = std::env::current_dir().context("Failed to determine the working directory")?;
     let stdin = io::stdin();
     if args.prompt.is_empty() && stdin.is_terminal() {
@@ -64,7 +79,7 @@ async fn main() -> Result<()> {
         );
         return tui::run(|key| {
             let (cwd, model, effort) = (cwd.clone(), args.model.clone(), args.effort.clone());
-            async move { Session::start(cwd, model, effort, true, key.as_ref()).await }
+            async move { Session::start(cwd, model, effort, permissions, true, key.as_ref()).await }
         })
         .await;
     }
@@ -75,6 +90,7 @@ async fn main() -> Result<()> {
         cwd.clone(),
         args.model.clone(),
         args.effort.clone(),
+        permissions,
         interactive,
         None,
     )
@@ -84,7 +100,15 @@ async fn main() -> Result<()> {
             eprint!("DeepSeek API Key (hidden, this run only) › ");
             let text = credentials::Secret::new(tui::read_hidden_line()?);
             let key = credentials::key(&text).context("DeepSeek sign-in cancelled.")?;
-            Session::start(cwd, args.model, args.effort, interactive, Some(&key)).await?
+            Session::start(
+                cwd,
+                args.model,
+                args.effort,
+                permissions,
+                interactive,
+                Some(&key),
+            )
+            .await?
         }
         result => result?,
     };
