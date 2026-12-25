@@ -324,17 +324,24 @@ impl DiffView {
         self.files.is_empty()
     }
 
-    pub fn empty_status(&self, available: usize) -> String {
-        let (status, compact) = match &self.scan {
-            Scan::Hidden => return String::new(),
-            Scan::Ready => (String::from("Working tree clean"), "Clean"),
-            Scan::Failed(error) => (format!("Diff unavailable · {error}"), "Diff unavailable"),
-        };
-        if plain_text(&status).width() <= available {
+    fn empty_status(&self) -> String {
+        match &self.scan {
+            Scan::Hidden => String::new(),
+            Scan::Ready => "Working tree clean".into(),
+            Scan::Failed(error) => format!("Diff unavailable · {error}"),
+        }
+    }
+
+    pub fn footer_error(&self, available: usize) -> Option<String> {
+        if !matches!(self.scan, Scan::Failed(_)) || available < "Diff unavailable".width() {
+            return None;
+        }
+        let status = self.empty_status();
+        Some(if plain_text(&status).width() <= available {
             status
         } else {
-            compact.into()
-        }
+            "Diff unavailable".into()
+        })
     }
 
     pub fn update(&mut self, result: anyhow::Result<Report>) {
@@ -610,7 +617,7 @@ impl DiffView {
     pub fn preferred_height(&mut self, width: u16) -> u16 {
         self.resize(width);
         let rows = if self.is_empty() {
-            Paragraph::new(self.empty_status(usize::MAX))
+            Paragraph::new(self.empty_status())
                 .wrap(Wrap { trim: false })
                 .line_count(width)
                 .max(1)
@@ -679,7 +686,7 @@ impl DiffView {
             self.scroll = (start + 1).saturating_sub(self.height).min(bottom);
         }
         if self.is_empty() {
-            let message = self.empty_status(usize::MAX);
+            let message = self.empty_status();
             let message = Paragraph::new(plain_text(&message))
                 .centered()
                 .fg(T.muted)

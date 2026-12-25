@@ -965,31 +965,26 @@ impl Chat {
             }
             right.spans.extend(actions.spans);
         }
-        if self.prompts.is_empty() && !self.diff.focused && self.diff.is_empty() {
-            let available = remaining.saturating_sub(right.width() + 3);
-            let status = self.diff.empty_status(available);
-            if !status.is_empty() && status.width() <= available {
-                right.push_span(" · ");
-                right.push_span(plain_text(&status).content.into_owned());
-            }
+        let available = remaining.saturating_sub(right.width() + 3);
+        if self.prompts.is_empty()
+            && !self.diff.focused
+            && let Some(status) = self.diff.footer_error(available)
+        {
+            right.push_span(" · ");
+            right.push_span(plain_text(&status).content.into_owned());
         }
+        let key = "Shift+Tab";
+        let label = " permissions · ";
         if show_model
             && self.turn_id.is_none()
             && self.prompts.is_empty()
             && !self.diff.focused
             && self.picker.is_none()
+            && right.width() + key.width() + label.width() <= remaining
         {
-            for (key, label) in [
-                ("Shift+Tab", " permissions · "),
-                ("Ctrl+P", " model/effort · "),
-                ("Ctrl+V", " image · "),
-            ] {
-                if right.width() + key.width() + label.width() <= remaining {
-                    right
-                        .spans
-                        .splice(..0, [key.fg(Color::Reset).bold(), label.into()]);
-                }
-            }
+            right
+                .spans
+                .splice(..0, [key.fg(Color::Reset).bold(), label.into()]);
         }
 
         let [state, directory, name] = Layout::horizontal([
@@ -2523,6 +2518,28 @@ mod tests {
         chat.diff.update(report);
     }
 
+    #[test]
+    fn footer_keeps_diff_errors_when_space_allows() {
+        let mut chat = Chat::default();
+        chat.diff
+            .update(Err(anyhow::anyhow!("cannot read repository")));
+        assert!(
+            render(&mut chat, 120, 12)[11]
+                .trim_end()
+                .ends_with("Diff unavailable · cannot read repository")
+        );
+        assert!(
+            render(&mut chat, 64, 12)[11]
+                .trim_end()
+                .ends_with("Diff unavailable")
+        );
+        assert!(
+            render(&mut chat, 40, 12)[11]
+                .trim_end()
+                .ends_with("gpt-5.5")
+        );
+    }
+
     #[tokio::test]
     async fn outside_git_the_footer_and_tab_leave_chat_alone() {
         let dir = tempfile::tempdir().unwrap();
@@ -2536,7 +2553,7 @@ mod tests {
         assert!(!chat.diff.focused && chat.diff_area.is_empty());
         crate::diff::tests::init_repo(dir.path());
         refresh(&mut chat, &mut stream).await;
-        assert!(render(&mut chat, 120, 24)[23].contains("Working tree clean"));
+        assert_eq!(render(&mut chat, 120, 24), before);
     }
 
     #[tokio::test]
@@ -2583,12 +2600,13 @@ mod tests {
         let mut chat = Chat::default();
         chat.draft.insert("draft");
         refresh(&mut chat, &mut stream).await;
-        for (w, h) in [(120, 18), (80, 24), (28, 12)] {
+        for (w, h) in [(202, 18), (80, 24), (50, 18), (28, 12)] {
             let screen = render(&mut chat, w, h);
             let status = screen[h as usize - 1].trim();
             assert!(status.starts_with("○ idle · "));
             if w >= 80 {
-                assert!(status.ends_with("(openai) gpt-5.5 · Working tree clean"));
+                assert!(status.ends_with("Shift+Tab permissions · (openai) gpt-5.5"));
+                assert!(!status.contains("Ctrl+V") && !status.contains("Ctrl+P"));
             } else {
                 assert!(status.ends_with("gpt-5.5"));
             }
@@ -2628,7 +2646,7 @@ mod tests {
         refresh(&mut chat, &mut stream).await;
         assert!(!chat.diff.focused);
         let screen = render(&mut chat, 80, 24);
-        assert!(screen[23].contains("Working tree clean"));
+        assert!(screen[23].trim_end().ends_with("(openai) gpt-5.5"));
         assert!(screen[21].contains("draft!"));
     }
 

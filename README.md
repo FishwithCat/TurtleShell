@@ -94,7 +94,7 @@ TurtleShell checks `git status` about once a second. The list includes staged, u
 
 Each path appears once. TurtleShell uses [similar](https://github.com/mitsuhiko/similar) to compare the last commit (`HEAD`) with the current working file. If staged and unstaged edits cancel each other out, the file stays listed with a note. Before the first commit, files appear as additions.
 
-Chat fills the terminal when the working tree is clean. The footer shows `Working tree clean` when space allows. Committing or reverting the last change closes the diff automatically.
+Chat fills the terminal when the working tree is clean. Committing or reverting the last change closes the diff automatically.
 
 With changes, the diff opens above chat and grows with its contents up to 60% of the space above the input box. Press Tab to focus the diff and raise the limit to 80%. The input box stays visible with a muted prompt and draft until you return to chat with Tab.
 
