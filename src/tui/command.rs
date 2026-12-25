@@ -32,7 +32,7 @@ pub(super) fn running_lines(command: &str) -> Vec<String> {
         collect_commands(tree.root_node(), script, &mut lines);
     }
     if lines.is_empty() {
-        lines.push(format!("Running {script}"));
+        lines.push(script.to_owned());
     }
     lines
 }
@@ -47,7 +47,7 @@ fn collect_commands(node: Node<'_>, script: &str, lines: &mut Vec<String>) {
             }
         }
         "comment" => {}
-        _ => lines.push(format!("Running {}", &script[node.byte_range()])),
+        _ => lines.push(script[node.byte_range()].to_owned()),
     }
 }
 
@@ -62,9 +62,9 @@ mod tests {
                 r#"/bin/zsh -lc "rg -n 'fn a' src; rg 'xxss|XXSS' src; ls target/debug/deps | wc -l""#
             ),
             [
-                "Running rg -n 'fn a' src",
-                "Running rg 'xxss|XXSS' src",
-                "Running ls target/debug/deps | wc -l"
+                "rg -n 'fn a' src",
+                "rg 'xxss|XXSS' src",
+                "ls target/debug/deps | wc -l"
             ]
         );
         assert_eq!(
@@ -72,12 +72,7 @@ mod tests {
                 r#"/bin/bash -c 'echo "a;b && c" && cargo test || echo failed
 pwd'"#
             ),
-            [
-                r#"Running echo "a;b && c""#,
-                "Running cargo test",
-                "Running echo failed",
-                "Running pwd"
-            ]
+            [r#"echo "a;b && c""#, "cargo test", "echo failed", "pwd"]
         );
     }
 
@@ -85,8 +80,8 @@ pwd'"#
     fn keeps_nested_scripts_and_unparsed_input_intact() {
         assert_eq!(
             running_lines(r#"echo "$(date; pwd)"; echo a\;b"#),
-            [r#"Running echo "$(date; pwd)""#, r"Running echo a\;b"]
+            [r#"echo "$(date; pwd)""#, r"echo a\;b"]
         );
-        assert_eq!(running_lines("echo 'x;y"), ["Running echo 'x;y"]);
+        assert_eq!(running_lines("echo 'x;y"), ["echo 'x;y"]);
     }
 }

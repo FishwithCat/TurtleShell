@@ -30,6 +30,7 @@ use crate::{
 
 mod command;
 mod diff_view;
+mod markdown;
 use diff_view::DiffView;
 
 // Single-prompt mode normally uses echoed terminal input. Keep secrets off screen.
@@ -138,6 +139,7 @@ enum Role {
     User,
     Agent,
     Status,
+    Command,
     Error,
 }
 
@@ -147,14 +149,14 @@ impl Role {
             Self::User => "❯".cyan().bold(),
             Self::Agent => "●".green(),
             Self::Status => "●".dark_gray(),
+            Self::Command => "$".cyan().bold(),
             Self::Error => "!".red().bold(),
         }
     }
 
     fn style(self) -> Style {
         match self {
-            Self::User => Style::new().cyan().bold(),
-            Self::Agent => Style::new(),
+            Self::User | Self::Agent | Self::Command => Style::new(),
             Self::Status => Style::new().dark_gray(),
             Self::Error => Style::new().red(),
         }
@@ -357,7 +359,11 @@ impl Chat {
         }
         let [area, footer] =
             Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).areas(area);
-        let wrap_status = self.draw_footer(frame, footer, info);
+        let show_diff = self.diff.focused || !self.diff.is_empty();
+        let side_by_side = show_diff && frame.area().width >= 180;
+        let stacked = show_diff && !side_by_side && area.height >= 17 && area.width >= 38;
+        let hidden = show_diff && !side_by_side && !stacked && !self.diff.focused;
+        let wrap_status = self.draw_footer(frame, footer, info, hidden);
         if let Some(prompt) = self.prompts.front() {
             let [title, details, hint, input] = Layout::vertical([
                 Constraint::Length(1),
@@ -391,9 +397,6 @@ impl Chat {
             }
             return;
         }
-        let show_diff = self.diff.focused || !self.diff.is_empty();
-        let side_by_side = show_diff && frame.area().width >= 180;
-        let stacked = show_diff && !side_by_side && area.height >= 17 && area.width >= 38;
         if self.diff.focused && !side_by_side && !stacked {
             self.draw_diff(frame, area);
             return;
@@ -413,11 +416,13 @@ impl Chat {
             self.draw_diff(frame, diff);
             chat
         } else if stacked {
-            let (diff_share, chat_share) = if self.diff.focused { (4, 1) } else { (3, 2) };
+            let share = if self.diff.focused { 4 } else { 3 };
+            let cap = (u32::from(history.height - 1) * share / 5) as u16;
+            let height = self.diff.preferred_height(history.width).min(cap);
             let [diff, divider, chat] = Layout::vertical([
-                Constraint::Fill(diff_share),
+                Constraint::Length(height),
                 Constraint::Length(1),
-                Constraint::Fill(chat_share),
+                Constraint::Fill(1),
             ])
             .areas(history);
             self.draw_diff(frame, diff);
@@ -438,21 +443,34 @@ impl Chat {
         ])
         .areas(area);
 
+        let border = Style::new().dark_gray();
         let rules = Block::default()
             .borders(Borders::TOP | Borders::BOTTOM)
-            .dark_gray();
+            .border_style(if self.diff.focused {
+                border.dim()
+            } else {
+                border
+            });
         let [marker, editor] = Layout::horizontal([Constraint::Length(2), Constraint::Min(1)])
             .areas(rules.inner(input));
         frame.render_widget(rules, input);
-        frame.render_widget(Role::User.icon(), marker);
-        frame.render_widget(draft.style(Role::User.style()), editor);
-        if !self.diff.focused {
+        if self.diff.focused {
+            frame.render_widget(draft.dark_gray(), editor);
+        } else {
+            frame.render_widget(Role::User.icon(), marker);
+            frame.render_widget(draft, editor);
             frame.set_cursor_position(Position::new(editor.x + cursor.x, editor.y + cursor.y));
         }
         history
     }
 
-    fn draw_footer(&self, frame: &mut Frame, area: Rect, info: &SessionInfo) -> bool {
+    fn draw_footer(
+        &self,
+        frame: &mut Frame,
+        area: Rect,
+        info: &SessionInfo,
+        hidden_diff: bool,
+    ) -> bool {
         let model = plain_text(&info.model);
         let width = area.width as usize;
         let mut wrap_status = false;
@@ -466,17 +484,33 @@ impl Chat {
             ("● ", "working", Color::Cyan)
         } else if self.status.is_empty() {
             ("● ", "streaming", Color::Magenta)
-        } else if plain_text(&self.status).width() + 3 + model.width() <= width {
-            ("● ", self.status.as_str(), Color::Cyan)
         } else {
-            wrap_status = true;
-            ("● ", "working", Color::Cyan)
+            // A detailed tool status can move into history to protect the shortcuts.
+            let budget = width.saturating_sub("● working ".width());
+            let actions = self.footer_actions(budget, hidden_diff);
+            if plain_text(&self.status).width() + 3 + model.width().max(actions.width()) <= width {
+                ("● ", self.status.as_str(), Color::Cyan)
+            } else {
+                wrap_status = true;
+                ("● ", "working", Color::Cyan)
+            }
         };
         let mut left = Line::from(vec![icon.fg(color), plain_text(status).fg(color)]);
         let cwd = display_path(&info.cwd, std::env::home_dir().as_deref());
         let cwd = cwd.to_string_lossy();
         let path = Line::from(plain_text(&cwd)).dark_gray();
-        let available = width.saturating_sub(left.width() + model.width() + 1);
+        // Reserve actions before allocating space to the path and provider.
+        let budget = width.saturating_sub(left.width() + 1);
+        let actions = self.footer_actions(budget, hidden_diff);
+        let action_width = actions.width();
+        let separator = if action_width > 0 { 3 } else { 0 };
+        let show_model = action_width + separator + model.width() <= budget;
+        let reserved = if show_model {
+            model.width() + separator
+        } else {
+            0
+        };
+        let available = budget.saturating_sub(action_width + reserved);
         let path_width = if available >= 3 + path.width().min(4) {
             left.push_span(" · ");
             (available - 3).min(path.width())
@@ -486,18 +520,28 @@ impl Chat {
 
         let mut right = Line::default();
         let remaining = width.saturating_sub(left.width() + path_width + 1);
-        if let Some(provider) = &info.provider {
-            let provider = plain_text(provider);
-            if provider.width() + 3 + model.width() <= remaining {
-                right = Line::from(vec!["(".into(), provider, ") ".into()]);
+        if show_model {
+            if let Some(provider) = &info.provider {
+                let provider = plain_text(provider);
+                if provider.width() + 3 + reserved + action_width <= remaining {
+                    right = Line::from(vec!["(".into(), provider, ") ".into()]);
+                }
             }
+            right.push_span(model);
         }
-        right.push_span(model);
-        let available = remaining.saturating_sub(right.width() + 3);
-        let hints = self.footer_hints(available);
-        if hints.width() > 0 && hints.width() <= available {
-            right.push_span(" · ");
-            right.spans.extend(hints.spans);
+        if action_width > 0 {
+            if show_model {
+                right.push_span(" · ");
+            }
+            right.spans.extend(actions.spans);
+        }
+        if self.prompts.is_empty() && !self.diff.focused && self.diff.is_empty() {
+            let available = remaining.saturating_sub(right.width() + 3);
+            let status = self.diff.empty_status(available);
+            if !status.is_empty() && status.width() <= available {
+                right.push_span(" · ");
+                right.push_span(plain_text(&status).content.into_owned());
+            }
         }
 
         let [state, directory, name] = Layout::horizontal([
@@ -514,32 +558,32 @@ impl Chat {
         wrap_status
     }
 
-    fn footer_hints(&self, available: usize) -> Line<'static> {
-        let mut hints = Line::default();
+    fn footer_actions(&self, budget: usize, hidden_diff: bool) -> Line<'static> {
+        let mut actions = Line::default();
+        let mut push = |key: &'static str, label: &str| {
+            let sep = if actions.width() == 0 { "" } else { " · " };
+            if actions.width() + sep.width() + key.width() + 1 + label.width() <= budget {
+                actions.push_span(sep);
+                actions.push_span(key.fg(Color::Reset).bold());
+                actions.push_span(format!(" {label}"));
+            }
+        };
         if !self.prompts.is_empty() {
-            hints.push_span("Enter reply · Esc decline");
-            if hints.width() + " · PgUp/PgDn scroll".width() <= available {
-                hints.push_span(" · PgUp/PgDn scroll");
-            }
+            push("Esc", "decline");
+            push("Enter", "reply");
+            push("PgUp/PgDn", "scroll");
         } else if self.diff.focused {
-            hints.push_span("Tab chat · Ctrl+C exit");
+            push("Tab", "chat");
+            push("Ctrl+C", "exit");
         } else {
-            if self.diff.is_empty() {
-                let summary = self.diff.empty_status(available);
-                hints.push_span(plain_text(&summary).content.into_owned());
+            if self.turn_id.is_some() && self.status != STOPPING {
+                push("Esc", "cancel");
             }
-            if self.turn_id.is_some() {
-                let cancel = if hints.width() == 0 {
-                    "Esc cancel"
-                } else {
-                    " · Esc cancel"
-                };
-                if hints.width() + cancel.width() <= available {
-                    hints.push_span(cancel);
-                }
+            if hidden_diff {
+                push("Tab", &self.diff.file_count());
             }
         }
-        hints
+        actions
     }
 
     fn draw_history(&mut self, frame: &mut Frame, area: Rect, wrap_status: bool) {
@@ -559,7 +603,7 @@ impl Chat {
         let commands = self
             .commands
             .iter()
-            .flat_map(|(_, lines)| lines.iter().map(|line| (Role::Status, line.as_str())));
+            .flat_map(|(_, lines)| lines.iter().map(|line| (Role::Command, line.as_str())));
         for (role, text) in self
             .messages
             .iter()
@@ -567,10 +611,13 @@ impl Chat {
             .chain(active)
             .chain(commands)
         {
-            let lines = text
-                .lines()
-                .map(|line| Line::from(plain_text(line)))
-                .collect::<Vec<_>>();
+            let lines = if matches!(role, Role::Agent) {
+                markdown::lines(text)
+            } else {
+                text.lines()
+                    .map(|line| Line::from(plain_text(line)))
+                    .collect()
+            };
             let paragraph = Paragraph::new(lines)
                 .style(role.style())
                 .wrap(Wrap { trim: false });
@@ -773,7 +820,8 @@ mod tests {
         assert!(screen.join("\n").contains("echo 1"));
         assert!(screen[13].contains("input required"));
         assert_status_color(&mut chat, Color::Yellow);
-        assert!(screen[13].trim_end().ends_with("gpt-5.5"));
+        assert!(screen[13].contains("gpt-5.5"));
+        assert!(screen[13].contains("Esc decline"));
         chat.handle(key(KeyCode::Char('y')));
         chat.handle(wheel(MouseEventKind::ScrollDown, 30, 5));
         render(&mut chat, 60, 14);
@@ -853,7 +901,7 @@ mod tests {
     }
 
     #[test]
-    fn footer_tracks_the_turn_and_keeps_the_model_visible() {
+    fn footer_prioritizes_actions_when_the_model_does_not_fit() {
         let mut chat = Chat::default();
         let screen = render(&mut chat, 80, 12);
         assert!(!screen.join("\n").contains("TurtleShell"));
@@ -875,19 +923,19 @@ mod tests {
         });
         let screen = render(&mut chat, 80, 12);
         assert!(screen[0].contains("❯ test"));
-        assert_eq!(screen[2].trim(), "● Running cargo test --locked");
+        assert_eq!(screen[2].trim(), "$ cargo test --locked");
         assert_eq!(screen[8].trim(), "─".repeat(78));
         assert!(
             screen[11]
                 .trim_start()
                 .starts_with("● working · /work/project")
         );
-        assert_eq!(screen.join("\n").matches("Running cargo test").count(), 1);
+        assert_eq!(screen.join("\n").matches("$ cargo test").count(), 1);
 
         let screen = render(&mut chat, 22, 12);
-        assert!(screen[2].contains("Running cargo test"));
+        assert!(screen[2].contains("$ cargo test"));
         assert!(screen[11].trim_start().starts_with("● working"));
-        assert!(screen[11].trim_end().ends_with("gpt-5.5"));
+        assert!(screen[11].trim_end().ends_with("Esc cancel"));
         chat.update(Update::CommandFinished {
             item_id: "cmd".into(),
         });
@@ -918,7 +966,7 @@ mod tests {
             let screen = render(&mut chat, width, 18);
             let entries: Vec<_> = screen
                 .iter()
-                .filter_map(|line| line.trim_start().strip_prefix("● Running "))
+                .filter_map(|line| line.trim_start().strip_prefix("$ "))
                 .map(|text| text.split('│').next().unwrap().trim())
                 .collect();
             assert_eq!(entries, ["pwd", "ls | wc -l", "cargo test"]);
@@ -929,10 +977,10 @@ mod tests {
             item_id: "a".into(),
         });
         let screen = render(&mut chat, 180, 18).join("\n");
-        assert!(!screen.contains("Running pwd") && !screen.contains("Running ls"));
-        assert!(screen.contains("● Running cargo test"));
+        assert!(!screen.contains("$ pwd") && !screen.contains("$ ls"));
+        assert!(screen.contains("$ cargo test"));
         chat.update(Update::Finished(Ok("done".into())));
-        assert!(!render(&mut chat, 180, 18).join("\n").contains("Running"));
+        assert!(!render(&mut chat, 180, 18).join("\n").contains("$ "));
     }
 
     #[test]
@@ -961,8 +1009,10 @@ mod tests {
             .unwrap();
         let buffer = terminal.backend().buffer();
         assert_eq!(buffer[(1, 0)].symbol(), "❯");
-        assert_eq!(buffer[(3, 0)].fg, Color::Cyan);
-        assert!(buffer[(3, 0)].modifier.contains(Modifier::BOLD));
+        assert_eq!(buffer[(1, 0)].fg, Color::Cyan);
+        assert!(buffer[(1, 0)].modifier.contains(Modifier::BOLD));
+        assert_eq!(buffer[(3, 0)].fg, Color::Reset);
+        assert!(!buffer[(3, 0)].modifier.contains(Modifier::BOLD));
         assert_eq!(buffer[(1, 2)].symbol(), "●");
         assert_eq!(buffer[(1, 2)].fg, Color::Green);
         assert_eq!(buffer[(3, 2)].fg, Color::Reset);
@@ -1104,22 +1154,99 @@ mod tests {
     }
 
     #[test]
+    fn short_windows_keep_diff_and_cancel_actions_ahead_of_the_provider() {
+        let mut chat = chat_with_diff();
+        chat.started("turn".into());
+        for w in [38, 40, 60] {
+            let screen = render(&mut chat, w, 16);
+            assert!(screen[15].contains("Esc cancel · Tab 1 file"));
+            assert!(!screen[15].contains("openai"));
+            assert!(chat.diff_area.is_empty());
+        }
+        chat.update(Update::Status("Calling example.long_tool_name".into()));
+        let screen = render(&mut chat, 40, 16);
+        assert!(screen[15].contains("Esc cancel · Tab 1 file"));
+        assert!(screen.iter().any(|s| s.contains("example.long_tool_name")));
+        let wide = render(&mut chat, 120, 24);
+        assert!(wide[0].contains("Tab files"));
+        assert!(!wide[23].contains("Tab 1 file"));
+        assert!(wide[23].contains("Esc cancel"));
+    }
+
+    #[test]
+    fn only_agent_messages_render_markdown_during_and_after_streaming() {
+        let mut chat = Chat::default();
+        let text = "## Test `src`";
+        chat.draft.insert(text);
+        chat.started("turn".into());
+        chat.update(Update::Delta {
+            item_id: "a".into(),
+            text: text.into(),
+        });
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        for finished in [false, true] {
+            if finished {
+                chat.update(Update::Finished(Ok(text.into())));
+            }
+            terminal.draw(|f| chat.draw(f, &session_info())).unwrap();
+            let b = terminal.backend().buffer();
+            assert_eq!(b[(3, 0)].symbol(), "#");
+            assert_eq!(b[(3, 2)].symbol(), "T");
+            assert!(b[(3, 2)].modifier.contains(Modifier::BOLD));
+            assert_eq!(b[(8, 2)].fg, Color::Cyan);
+        }
+    }
+
+    #[test]
+    fn compact_list_leaves_seventeen_chat_rows_and_dims_only_the_inactive_draft() {
+        let mut chat = chat_with_diff();
+        chat.draft.insert("draft");
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal.draw(|f| chat.draw(f, &session_info())).unwrap();
+        assert_eq!(chat.diff_area.height, 2);
+        assert_eq!(chat.page + 1, 17);
+        let b = terminal.backend().buffer();
+        assert_eq!(b[(1, 21)].fg, Color::Cyan);
+        assert_eq!(b[(3, 21)].fg, Color::Reset);
+        chat.handle(key(KeyCode::Tab));
+        terminal.draw(|f| chat.draw(f, &session_info())).unwrap();
+        let b = terminal.backend().buffer();
+        assert_eq!(b[(1, 1)].fg, Color::Cyan);
+        assert_eq!(b[(1, 21)].symbol(), " ");
+        assert_eq!(b[(3, 21)].fg, Color::DarkGray);
+        assert!(b[(1, 20)].modifier.contains(Modifier::DIM));
+        assert_eq!(chat.draft.text, "draft");
+    }
+
+    #[test]
     fn stacked_diff_grows_on_focus_without_moving_the_draft() {
         let mut chat = chat_with_diff();
         chat.messages
             .push((Role::Agent, "history\n".repeat(30) + "latest reply"));
         chat.draft.insert("first\nsecond\nthird");
         let before = render(&mut chat, 120, 32);
-        assert_eq!(chat.diff_area, Rect::new(1, 0, 118, 15));
-        assert!(before[0].contains("Git diff"));
-        assert_eq!(before[15].trim(), "─".repeat(118));
+        assert_eq!(chat.diff_area, Rect::new(1, 0, 118, 2));
+        assert!(before[0].contains("Git diff · 1 file") && before[0].contains("Tab files"));
+        assert_eq!(before[2].trim(), "─".repeat(118));
         assert!(before[25].contains("latest reply"));
         assert!(before[27].contains("❯ first") && before[29].contains("third"));
 
         chat.handle(key(KeyCode::Tab));
         let focused = render(&mut chat, 120, 32);
-        assert_eq!(chat.diff_area, Rect::new(1, 0, 118, 20));
-        assert_eq!(focused[25..31], before[25..31]);
+        assert_eq!(chat.diff_area, Rect::new(1, 0, 118, 3));
+        assert!(focused[2].contains("Enter view"));
+        assert_eq!(focused[27].trim(), "first");
+        assert_eq!(focused[28..31], before[28..31]);
+        chat.handle(key(KeyCode::Right));
+        let expanded = render(&mut chat, 120, 32);
+        assert_eq!(chat.diff_area.height, 20);
+        assert_eq!(expanded[25..31], focused[25..31]);
+        chat.handle(key(KeyCode::Tab));
+        let inline = render(&mut chat, 120, 32);
+        assert_eq!(chat.diff_area.height, 15);
+        assert_eq!(inline[25..31], before[25..31]);
+        chat.handle(key(KeyCode::Tab));
+        chat.handle(key(KeyCode::Left));
         chat.handle(key(KeyCode::Tab));
         assert_eq!(render(&mut chat, 120, 32), before);
     }
@@ -1139,6 +1266,7 @@ mod tests {
             let small = render(&mut chat, w, h);
             assert!(chat.diff_area.is_empty());
             assert!(small[0].contains("reply"));
+            assert!(small[h as usize - 1].contains("Tab 1 file"));
             chat.handle(key(KeyCode::Tab));
             let diff = render(&mut chat, w, h);
             assert_eq!(chat.diff_area, Rect::new(1, 0, w - 2, h - 1));
@@ -1282,8 +1410,10 @@ mod tests {
         chat.handle(key(KeyCode::Right));
         let expanded = render(&mut chat, 100, 24);
         assert!(expanded[1].contains("R old.rs → new.rs"));
-        assert!(expanded[2].contains("HEAD") && expanded[2].contains("Current"));
-        assert!(expanded[3].contains("- before") && expanded[3].contains("+ after"));
+        assert!(expanded[2].contains("- before") && expanded[3].contains("+ after"));
+        let wide = render(&mut chat, 120, 24);
+        assert!(wide[2].contains("HEAD") && wide[2].contains("Current"));
+        assert!(wide[3].contains("- before") && wide[3].contains("+ after"));
         chat.handle(key(KeyCode::Enter));
         std::fs::write(root.join("new.rs"), "before\n").unwrap();
         refresh(&mut chat, &mut stream).await;
@@ -1367,41 +1497,47 @@ mod tests {
         refresh(&mut chat, &mut stream).await;
 
         chat.handle(key(KeyCode::Tab));
-        chat.handle(key(KeyCode::Right));
-        let preview = render(&mut chat, 80, 24);
-        chat.handle(key(KeyCode::Char('a')));
-        assert_eq!(render(&mut chat, 80, 24), preview);
-        chat.handle(key(KeyCode::Enter));
-        let compact = render(&mut chat, 80, 24);
-        let top = usize::from(chat.diff_area.y) + 3;
-        let footer = usize::from(chat.diff_area.bottom()) - 1;
-        assert!(compact[footer].contains("a all"));
-        assert!(compact[top].contains("code 07"));
-        assert!(compact[top + 7].contains('⋯') && compact[top + 7].contains('│'));
-        assert!(compact[top + 8].contains("code 37"));
+        for (width, split) in [(80, false), (120, true)] {
+            chat.handle(key(KeyCode::Right));
+            let preview = render(&mut chat, width, 24);
+            chat.handle(key(KeyCode::Char('a')));
+            assert_eq!(render(&mut chat, width, 24), preview);
+            chat.handle(key(KeyCode::Enter));
+            let compact = render(&mut chat, width, 24);
+            let top = usize::from(chat.diff_area.y) + if split { 3 } else { 2 };
+            let footer = usize::from(chat.diff_area.bottom()) - 1;
+            assert!(compact[footer].contains("a all"));
+            assert!(compact[top].contains("code 07"));
+            let gap = top + if split { 7 } else { 8 };
+            assert!(compact[gap].contains('⋯'));
+            assert_eq!(compact[gap].contains('│'), split);
+            assert!(compact[gap + 1].contains("code 37"));
 
-        chat.handle(key(KeyCode::Char('A')));
-        assert_eq!(render(&mut chat, 80, 24), compact);
-        chat.handle(key(KeyCode::Char('a')));
-        let full = render(&mut chat, 80, 24);
-        assert!(full[footer].contains("a diff"));
-        assert_eq!(full[top..top + 7], compact[top..top + 7]);
-        assert!(full[top + 7].contains("code 14"));
-        assert!(
-            full[top + 3].contains("10 - code 10") && full[top + 3].contains("10 + first edit")
-        );
-        chat.handle(key(KeyCode::Char('a')));
-        assert_eq!(render(&mut chat, 80, 24), compact);
+            chat.handle(key(KeyCode::Char('A')));
+            assert_eq!(render(&mut chat, width, 24), compact);
+            chat.handle(key(KeyCode::Char('a')));
+            let full = render(&mut chat, width, 24);
+            assert!(full[footer].contains("a diff"));
+            assert_eq!(full[top..gap], compact[top..gap]);
+            assert!(full[gap].contains("code 14"));
+            assert!(full[top + 3].contains("- code 10"));
+            let addition = top + if split { 3 } else { 4 };
+            assert!(full[addition].contains("10 + first edit"));
+            chat.handle(key(KeyCode::Char('a')));
+            assert_eq!(render(&mut chat, width, 24), compact);
 
-        chat.handle(key(KeyCode::Char('a')));
-        chat.handle(key(KeyCode::Home));
-        assert!(render(&mut chat, 80, 24)[top].contains("code 01"));
-        chat.handle(key(KeyCode::End));
-        assert!(render(&mut chat, 80, 24)[footer - 1].contains("code 60"));
-        chat.handle(key(KeyCode::Esc));
-        assert_eq!(render(&mut chat, 80, 24), preview);
-        chat.handle(key(KeyCode::Enter));
-        assert_eq!(render(&mut chat, 80, 24), compact);
+            chat.handle(key(KeyCode::Char('a')));
+            chat.handle(key(KeyCode::Home));
+            assert!(render(&mut chat, width, 24)[top].contains("code 01"));
+            chat.handle(key(KeyCode::End));
+            assert!(render(&mut chat, width, 24)[footer - 1].contains("code 60"));
+            chat.handle(key(KeyCode::Esc));
+            assert_eq!(render(&mut chat, width, 24), preview);
+            chat.handle(key(KeyCode::Enter));
+            assert_eq!(render(&mut chat, width, 24), compact);
+            chat.handle(key(KeyCode::Esc));
+            chat.handle(key(KeyCode::Left));
+        }
     }
 
     #[tokio::test]
@@ -1419,7 +1555,7 @@ mod tests {
         std::fs::write(root.join("a"), format!("{new}\n")).unwrap();
         std::fs::write(
             root.join("b"),
-            "replacement text that needs horizontal scrolling\n",
+            "replacement text that still needs horizontal scrolling in a wide pane\n",
         )
         .unwrap();
         std::fs::remove_file(root.join("c")).unwrap();
@@ -1433,39 +1569,35 @@ mod tests {
         assert!(list[header + 1].contains("❯ A a"));
         assert!(list[header + 2].contains("  M b"));
         assert!(list[header + 3].contains("  U c"));
-        assert!(
-            list[header + 4..keys]
-                .iter()
-                .all(|row| row.trim().is_empty())
-        );
+        assert_eq!(keys, header + 4);
         chat.handle(key(KeyCode::Enter));
         let added = render(&mut chat, 80, 30);
         assert!(added[header + 2].contains(new) && !added[header + 2].contains('│'));
-        assert!(
-            added[header + 3..keys]
-                .iter()
-                .all(|row| row.trim().is_empty())
-        );
+        assert_eq!(chat.diff_area.height, 4);
+        assert!(added[header + 3].contains("Enter back"));
         chat.handle(key(KeyCode::Enter));
         assert_eq!(render(&mut chat, 80, 30), list);
         chat.handle(key(KeyCode::Down));
         let selected = render(&mut chat, 80, 30);
         chat.handle(key(KeyCode::Enter));
-        let screen = render(&mut chat, 80, 30);
-        assert!(screen[header + 1].contains("❯ M b"));
+        let narrow = render(&mut chat, 80, 30);
+        assert!(narrow[header + 1].contains("❯ M b"));
+        assert!(narrow[header + 2].contains("- original"));
+        assert!(
+            narrow[header + 3].contains("+ replacement")
+                && narrow[header + 3].contains("wide pane")
+        );
+        assert!(!narrow[keys].contains("pan"));
+        let screen = render(&mut chat, 120, 30);
         assert!(screen[header + 2].contains("HEAD") && screen[header + 2].contains("Current"));
         assert!(
             screen[header + 3].contains("original") && screen[header + 3].contains("replacement")
         );
-        assert!(
-            screen[header + 4..keys]
-                .iter()
-                .all(|row| row.trim().is_empty())
-        );
         assert!(screen[keys].contains("←→ pan"));
         chat.handle(key(KeyCode::Right));
-        let panned = render(&mut chat, 80, 30);
+        let panned = render(&mut chat, 120, 30);
         assert_ne!(panned[header + 3], screen[header + 3]);
+        assert_eq!(render(&mut chat, 80, 30), narrow);
         chat.handle(key(KeyCode::Enter));
         assert_eq!(render(&mut chat, 80, 30), selected);
         chat.handle(key(KeyCode::Down));
@@ -1499,7 +1631,7 @@ mod tests {
         refresh(&mut chat, &mut stream).await;
         chat.handle(key(KeyCode::Tab));
         chat.handle(key(KeyCode::Right));
-        for (width, height) in [(120, 18), (80, 24)] {
+        for (width, height) in [(120, 18), (115, 24), (180, 24)] {
             let screen = render(&mut chat, width, height);
             assert!(screen.iter().any(|s| s.contains("keep typing")));
             assert!(
@@ -1530,22 +1662,18 @@ mod tests {
         render(&mut chat, 80, 24);
         chat.handle(key(KeyCode::Right));
         let screen = render(&mut chat, 80, 24);
-        assert!(
-            screen
-                .iter()
-                .any(|s| s.contains("old text") && s.contains("new text"))
-        );
+        assert!(screen[2].contains("old text"));
+        assert!(screen[3].contains("new text"));
+        assert!(!screen.iter().any(|s| s.contains("←→ pan")));
         chat.handle(key(KeyCode::Left));
         chat.handle(key(KeyCode::End));
         let screen = render(&mut chat, 80, 24);
         assert!(screen.iter().any(|s| s.contains("M demo.rs")));
         assert!(screen.iter().any(|s| s.contains("26 + last")));
         chat.handle(key(KeyCode::Home));
-        assert!(
-            render(&mut chat, 40, 12)
-                .iter()
-                .any(|s| s.contains("before") && s.contains("after"))
-        );
+        let small = render(&mut chat, 40, 12);
+        assert!(small[2].contains("- before"));
+        assert!(small[4].contains("+ after"));
         assert_eq!(chat.handle(key(KeyCode::Esc)), Action::None);
         assert!(chat.diff.focused);
         assert_eq!(chat.handle(key(KeyCode::Esc)), Action::None);

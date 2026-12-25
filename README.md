@@ -22,9 +22,9 @@ cd /path/to/project
 tsh
 ```
 
-Your messages start with a cyan `❯`. The agent’s replies stream beside a green `●`. You can draft a follow-up while the agent works and send it once the turn ends. The agent keeps the conversation in memory until you exit.
+Your messages start with a cyan `❯`. The agent’s replies stream beside a green `●`. Chat highlights Markdown headings, bold text and inline code in replies. Fenced code blocks have a vertical line along the left edge. You can draft a follow-up while the agent works and send it once the turn ends. The agent keeps the conversation in memory until you exit.
 
-While shell commands run, the footer reads `working`. Chat shows each active command beside a gray `●`. Commands in the same shell call appear separately, with each pipeline kept together.
+While shell commands run, the footer reads `working`. Chat shows each active command beside a cyan `$`. Commands in the same shell call appear separately, with each pipeline kept together.
 
 ## Git diff
 
@@ -34,13 +34,13 @@ Each path appears once. TurtleShell uses [similar](https://github.com/mitsuhiko/
 
 Chat fills the terminal when the working tree is clean. The footer shows `Working tree clean` when space allows. Committing or reverting the last change closes the diff automatically.
 
-With changes, the diff opens above chat and takes 60% of the space above the input box. Press Tab to focus it and expand it to 80%. Press Tab again to return to chat. The input box stays at the bottom.
+With changes, the diff opens above chat and grows with its contents up to 60% of the space above the input box. Press Tab to focus the diff and raise the limit to 80%. The draft stays in place and dims until you return to chat with Tab.
 
-At 180 columns or wider, the diff sits to the right of chat. On smaller terminals without room to stack both panes (under 40 columns or 18 rows), Tab switches between full-screen views.
+At 180 columns or wider, the diff sits to the right of chat. On smaller terminals without room to stack both panes (under 40 columns or 18 rows), Tab switches between full-screen views. When chat hides pending changes, the footer shows a shortcut such as `Tab 1 file` if space permits.
 
 - **Added** files (green `A`) wrap long lines to fit the pane. Line numbers appear once per source line. A new empty file shows `Empty file` until you save content.
 - **Deleted** files (red `U`) use the full diff width and mark each removed line with a red `-`.
-- **Modified** files (yellow `M`) show the original lines under **HEAD** and the latest lines under **Current**. Green `+` marks additions and red `-` marks removals.
+- **Modified** files (yellow `M`) show **HEAD** and **Current** side by side when each column has room for at least 48 characters of code. Narrower panes show one unified diff with wrapped lines. Green `+` marks additions and red `-` marks removals.
 - **Renamed** files (cyan `R`) show `old path → new path`. A pure rename stays on one line. Enter and Right open a comparison only when the content changed. TurtleShell uses Git’s rename detection and also pairs unstaged deletions with byte-identical untracked files. An unstaged move with edits can appear as a deletion and an addition until Git recognizes the rename.
 
 The diff opens as a list of changed files. Each file starts collapsed and shows its status and line counts. Added text appears in green, removed text in red, and unchanged text in the terminal’s default color. All lines keep the terminal’s background.
@@ -51,9 +51,9 @@ Press Tab to focus the list. Use Up and Down to move the `❯` to a file, then p
 | --- | --- | --- |
 | Enter | View the selected file | Return to the list |
 | Esc | Return to chat | Return to the list |
-| `a` | — | Toggle between three lines of context and the full side-by-side file when unchanged lines are hidden |
+| `a` | — | Toggle between three lines of context and the full file when unchanged lines are hidden |
 | Up / Down | Select the previous or next file, wrapping at either end | Scroll one line within the selected file |
-| Left / Right | Collapse or expand the selected file | Scroll wide modified or deleted files horizontally |
+| Left / Right | Collapse or expand the selected file | Scroll side-by-side comparisons or deleted files horizontally |
 | Page Up / Page Down | Scroll the diff by one page | Scroll the selected file by one page |
 | Home / End | Jump to the first or last file | Jump to the top left or bottom of the selected file |
 
@@ -86,7 +86,7 @@ Use `-m <MODEL>` to override the default model for one run. A prompt argument ta
 
 ## Tools and permissions
 
-TurtleShell uses the tools offered by the local Codex CLI for your model, account, and configuration. These can include shell commands, patches, web search, image tools, skills, plugins, apps, MCP servers, and subagents. Codex applies its project trust, hooks, sandbox, and approval policies. The single-line footer shows the status and working directory on the left and the model name on the right. Your home directory appears as `~`. Long paths shorten from the left, and the provider appears when space allows.
+TurtleShell uses the tools offered by the local Codex CLI for your model, account, and configuration. These can include shell commands, patches, web search, image tools, skills, plugins, apps, MCP servers, and subagents. Codex applies its project trust, hooks, sandbox, and approval policies. The single-line footer shows the status and working directory on the left and the model name on the right. Your home directory appears as `~`. Long paths shorten from the left. The footer reserves space for actions such as `Esc cancel` before the model, path and provider.
 
 **Commands and edits can change files without a prompt when the active policy allows them.** Work in a trusted directory. Your model provider can receive file contents and tool output.
 
