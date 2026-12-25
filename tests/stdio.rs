@@ -12,6 +12,10 @@ use serde_json::{Value, json};
 
 // Replay server messages and record the client's JSON independently of field order.
 fn run(server: &str, key: Option<&str>) -> (Output, Vec<Value>) {
+    run_with_args(server, key, &["-m", "demo"])
+}
+
+fn run_with_args(server: &str, key: Option<&str>, args: &[&str]) -> (Output, Vec<Value>) {
     let dir = tempfile::tempdir().unwrap();
     let codex = dir.path().join("codex");
     fs::write(
@@ -43,7 +47,7 @@ receive
         command.env("CODEX_API_KEY", key);
     }
     let mut child = command
-        .args(["-m", "demo"])
+        .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -62,6 +66,42 @@ receive
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
     (output, messages)
+}
+
+#[test]
+fn checks_effort_against_the_providers_paginated_catalog_before_sending_input() {
+    let server = r#"
+echo '{"id":2,"result":{"thread":{"id":"t"},"model":"demo","modelProvider":"custom"}}'
+receive
+echo '{"id":3,"result":{"data":[{"model":"other"}],"nextCursor":"next"}}'
+receive
+echo '{"id":4,"result":{"data":[{"model":"demo","supportedReasoningEfforts":[{"reasoningEffort":"high"}]}]}}'
+if receive; then
+    echo '{"id":5,"result":{"turn":{"id":"a"}}}'
+    echo '{"method":"item/completed","params":{"threadId":"t","turnId":"a","item":{"type":"agentMessage","text":"done"}}}'
+    echo '{"method":"turn/completed","params":{"threadId":"t","turn":{"id":"a","status":"completed"}}}'
+fi
+"#;
+    let (output, messages) = run_with_args(server, None, &["-m", "demo", "-e", "high"]);
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, b"done\n");
+    assert_eq!(
+        messages[2]["params"],
+        json!({"ephemeral":true,"model":"demo","config":{"model_reasoning_effort":"high"}})
+    );
+    assert_eq!(messages[3]["method"], "model/list");
+    assert_eq!(messages[3]["params"], json!({"modelProvider":"custom"}));
+    assert_eq!(
+        messages[4]["params"],
+        json!({"modelProvider":"custom","cursor":"next"})
+    );
+    assert_eq!(messages[5]["method"], "turn/start");
+
+    let (output, messages) = run_with_args(server, None, &["--effort", "unknown"]);
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("Unsupported reasoning effort"));
+    assert!(messages.iter().all(|m| m["method"] != "turn/start"));
 }
 
 #[test]

@@ -31,7 +31,9 @@ use crate::{
 mod command;
 mod diff_view;
 mod markdown;
+mod model_picker;
 use diff_view::DiffView;
+use model_picker::ModelPicker;
 
 // Single-prompt mode normally uses echoed terminal input. Keep secrets off screen.
 pub fn read_hidden_line() -> Result<String> {
@@ -105,6 +107,18 @@ async fn chat_loop(terminal: &mut DefaultTerminal, session: &mut Session) -> Res
                         Err(error) => chat.error(error),
                     }
                 }
+                Action::ChooseModel => {
+                    let models = session.models().await;
+                    match models.and_then(|models| ModelPicker::new(models, &session.info)) {
+                        Ok(picker) => chat.picker = Some(picker),
+                        Err(error) => chat.error(error),
+                    }
+                }
+                Action::ApplyModel(model, effort) => {
+                    if let Err(error) = session.set_model(model, effort).await {
+                        chat.error(error);
+                    }
+                }
                 Action::Respond(id, response) => {
                     if let Err(error) = session.respond(id, response).await {
                         chat.error(error);
@@ -167,6 +181,7 @@ impl Role {
 struct Chat {
     diff: DiffView,
     diff_area: Rect,
+    picker: Option<ModelPicker>,
     messages: Vec<(Role, String)>,
     draft: Draft,
     prompts: VecDeque<Prompt>,
@@ -186,6 +201,8 @@ struct Chat {
 enum Action {
     None,
     Send,
+    ChooseModel,
+    ApplyModel(String, Option<String>),
     Respond(RequestId, Reply),
     Cancel,
     Quit,
@@ -213,7 +230,11 @@ impl Chat {
             && let Some(code) = wheel_key(mouse.kind)
         {
             let pointer = Position::new(mouse.column, mouse.row);
-            if self.diff_area.contains(pointer) {
+            if !self.prompts.is_empty() {
+                self.scroll_text(code);
+            } else if let Some(picker) = &mut self.picker {
+                picker.navigate(code);
+            } else if self.diff_area.contains(pointer) {
                 self.diff.handle_scroll(code);
             } else {
                 self.scroll_text(code);
@@ -224,15 +245,27 @@ impl Chat {
             return self.handle_prompt(event);
         }
         match event {
-            Event::Paste(text) if !self.diff.focused => self
+            Event::Paste(text) if !self.diff.focused && self.picker.is_none() => self
                 .draft
                 .insert(&text.replace("\r\n", "\n").replace('\r', "\n")),
             Event::Key(key) if key.kind != KeyEventKind::Release => {
                 let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
                 match key.code {
                     KeyCode::Char('c' | 'd') if ctrl => return Action::Quit,
+                    code if let Some(picker) = &mut self.picker => match code {
+                        KeyCode::Esc => self.picker = None,
+                        KeyCode::Enter => {
+                            let action = picker.selection();
+                            self.picker = None;
+                            return action;
+                        }
+                        _ => picker.navigate(code),
+                    },
                     KeyCode::Tab | KeyCode::BackTab => self.diff.toggle_focus(),
                     code if self.diff.focused => self.diff.handle(code),
+                    KeyCode::Char('p') if ctrl && self.turn_id.is_none() => {
+                        return Action::ChooseModel;
+                    }
                     KeyCode::Esc if self.turn_id.is_some() => return Action::Cancel,
                     KeyCode::Esc => return Action::Quit,
                     KeyCode::Up | KeyCode::Down | KeyCode::PageUp | KeyCode::PageDown => {
@@ -241,6 +274,10 @@ impl Chat {
                     KeyCode::Enter
                         if self.turn_id.is_none() && !self.draft.text.trim().is_empty() =>
                     {
+                        if matches!(self.draft.text.trim(), "/model" | "/effort") {
+                            self.draft = Draft::default();
+                            return Action::ChooseModel;
+                        }
                         return Action::Send;
                     }
                     _ => self.draft.edit(key),
@@ -432,6 +469,9 @@ impl Chat {
             history
         };
         self.draw_history(frame, history, wrap_status);
+        if let Some(picker) = &self.picker {
+            picker.draw(frame, area, info);
+        }
     }
 
     fn draw_input(&self, frame: &mut Frame, area: Rect, min_history: u16) -> Rect {
@@ -454,7 +494,7 @@ impl Chat {
         let [marker, editor] = Layout::horizontal([Constraint::Length(2), Constraint::Min(1)])
             .areas(rules.inner(input));
         frame.render_widget(rules, input);
-        if self.diff.focused {
+        if self.diff.focused || self.picker.is_some() {
             frame.render_widget(draft.dark_gray(), editor);
         } else {
             frame.render_widget(Role::User.icon(), marker);
@@ -471,7 +511,7 @@ impl Chat {
         info: &SessionInfo,
         hidden_diff: bool,
     ) -> bool {
-        let model = plain_text(&info.model);
+        let mut model = Line::from(plain_text(&info.model));
         let width = area.width as usize;
         let mut wrap_status = false;
         let (icon, status, color) = if !self.prompts.is_empty() {
@@ -504,6 +544,12 @@ impl Chat {
         let actions = self.footer_actions(budget, hidden_diff);
         let action_width = actions.width();
         let separator = if action_width > 0 { 3 } else { 0 };
+        if let Some(level) = info.effort.as_deref().map(plain_text)
+            && action_width + separator + model.width() + 1 + level.width() <= budget
+        {
+            model.push_span(" ");
+            model.push_span(level);
+        }
         let show_model = action_width + separator + model.width() <= budget;
         let reserved = if show_model {
             model.width() + separator
@@ -527,7 +573,7 @@ impl Chat {
                     right = Line::from(vec!["(".into(), provider, ") ".into()]);
                 }
             }
-            right.push_span(model);
+            right.spans.extend(model.spans);
         }
         if action_width > 0 {
             if show_model {
@@ -542,6 +588,18 @@ impl Chat {
                 right.push_span(" · ");
                 right.push_span(plain_text(&status).content.into_owned());
             }
+        }
+        if show_model
+            && self.turn_id.is_none()
+            && self.prompts.is_empty()
+            && !self.diff.focused
+            && self.picker.is_none()
+            && right.width() + "Ctrl+P model/effort · ".width() <= remaining
+        {
+            right.spans.splice(
+                ..0,
+                ["Ctrl+P".fg(Color::Reset).bold(), " model/effort · ".into()],
+            );
         }
 
         let [state, directory, name] = Layout::horizontal([
@@ -782,6 +840,7 @@ mod tests {
     fn session_info() -> SessionInfo {
         SessionInfo {
             model: "gpt-5.5".into(),
+            effort: None,
             provider: Some("openai".into()),
             cwd: "/work/project".into(),
         }
@@ -798,6 +857,74 @@ mod tests {
             row,
             modifiers: KeyModifiers::NONE,
         })
+    }
+
+    fn model_picker() -> ModelPicker {
+        let models = serde_json::from_value(serde_json::json!([
+            {"model":"fixed"},
+            {"model":"gpt-5.5","defaultReasoningEffort":"low","supportedReasoningEfforts":[
+                {"reasoningEffort":"low"}, {"reasoningEffort":"high","description":"More reasoning"}
+            ]},
+            {"model":"other","defaultReasoningEffort":"medium","supportedReasoningEfforts":[
+                {"reasoningEffort":"low"}, {"reasoningEffort":"medium"}
+            ]}
+        ]))
+        .unwrap();
+        let mut info = session_info();
+        info.effort = Some("high".into());
+        ModelPicker::new(models, &info).unwrap()
+    }
+
+    #[test]
+    fn one_picker_applies_both_settings_and_preserves_the_draft() {
+        let mut chat = Chat::default();
+        chat.draft.insert("draft");
+        let shortcut = Event::Key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL));
+        assert_eq!(chat.handle(shortcut.clone()), Action::ChooseModel);
+        chat.picker = Some(model_picker());
+        let panel = render(&mut chat, 80, 16).join("\n");
+        assert!(panel.contains("❯ gpt-5.5 ✓") && panel.contains("More reasoning"));
+        chat.handle(key(KeyCode::Down));
+        assert!(render(&mut chat, 24, 7).join("\n").contains("‹ medium ›"));
+        chat.handle(key(KeyCode::Left));
+        chat.handle(Event::Paste("ignore".into()));
+        assert_eq!(
+            chat.handle(key(KeyCode::Enter)),
+            Action::ApplyModel("other".into(), Some("low".into()))
+        );
+        assert!(chat.picker.is_none() && chat.messages.is_empty());
+        assert_eq!(chat.draft.text, "draft");
+        chat.started("busy".into());
+        assert_eq!(chat.handle(shortcut), Action::None);
+    }
+
+    #[test]
+    fn model_commands_stay_local_and_escape_discards_both_choices() {
+        let mut chat = Chat::default();
+        for command in ["/model", "/effort"] {
+            chat.draft.insert(command);
+            assert_eq!(chat.handle(key(KeyCode::Enter)), Action::ChooseModel);
+            assert!(chat.draft.text.is_empty());
+            chat.picker = Some(model_picker());
+            chat.handle(key(KeyCode::Up));
+            chat.handle(key(KeyCode::Right));
+            assert!(
+                render(&mut chat, 80, 16)
+                    .join("\n")
+                    .contains("Not configurable")
+            );
+            chat.handle(key(KeyCode::Down));
+            assert!(
+                render(&mut chat, 80, 16)
+                    .join("\n")
+                    .contains("More reasoning")
+            );
+            chat.handle(key(KeyCode::Left));
+            assert_eq!(chat.handle(key(KeyCode::Esc)), Action::None);
+            assert!(chat.picker.is_none() && chat.messages.is_empty());
+        }
+        chat.draft.insert("/models/example");
+        assert_eq!(chat.handle(key(KeyCode::Enter)), Action::Send);
     }
 
     #[test]

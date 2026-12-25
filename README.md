@@ -26,6 +26,23 @@ Your messages start with a cyan `❯`. The agent’s replies stream beside a gre
 
 While shell commands run, the footer reads `working`. Chat shows each active command beside a cyan `$`. Commands in the same shell call appear separately, with each pipeline kept together.
 
+## Model and reasoning effort
+
+When chat is idle, press **Ctrl+P** to choose a model and reasoning effort together. Your draft stays in place. You can also type `/model` or `/effort` on its own and press Enter to open the same picker.
+
+- **Up / Down** moves between models available from your current Codex provider. A check mark identifies the current model.
+- **Left / Right** cycles through the highlighted model’s reasoning levels. The picker keeps your preferred level when supported and otherwise starts at the model’s default.
+- **Enter** applies both settings to subsequent messages in the same chat. **Esc** dismisses the picker without changes.
+
+To start chat or run a single prompt with specific settings, put `-m` (`--model`) and `-e` (`--effort`) before the prompt. You can use either flag independently.
+
+```sh
+tsh -m gpt-5.5 -e high
+tsh --effort medium "Explain the latest commit."
+```
+
+These settings last until you exit. TurtleShell leaves your Codex configuration unchanged.
+
 ## Git diff
 
 TurtleShell checks `git status` about once a second. The list includes staged, unstaged and untracked files, including changes made before startup. Git’s ignore rules apply. Outside a Git worktree or without Git on your `PATH`, the diff and its shortcuts stay hidden.
@@ -63,6 +80,7 @@ Use the mouse wheel or trackpad to scroll the pane under the pointer without cha
 | --- | --- |
 | Tab | Focus the file list from chat, or return to chat from either diff mode |
 | Enter in chat | Send your message |
+| Ctrl+P in idle chat | Choose the model and reasoning effort |
 | Ctrl+J | Insert a newline |
 | Left / Right, Home / End | Move the cursor in chat |
 | Ctrl+U | Clear the draft |
@@ -82,11 +100,11 @@ tsh "Run cargo test and summarize any failures."
 printf 'Explain ownership in Rust.\n' | tsh
 ```
 
-Use `-m <MODEL>` to override the default model for one run. A prompt argument takes precedence over piped text. With a terminal attached, TurtleShell can still read replies to tool requests.
+A prompt argument takes precedence over piped text. With a terminal attached, TurtleShell can still read replies to tool requests.
 
 ## Tools and permissions
 
-TurtleShell uses the tools offered by the local Codex CLI for your model, account, and configuration. These can include shell commands, patches, web search, image tools, skills, plugins, apps, MCP servers, and subagents. Codex applies its project trust, hooks, sandbox, and approval policies. The single-line footer shows the status and working directory on the left and the model name on the right. Your home directory appears as `~`. Long paths shorten from the left. The footer reserves space for actions such as `Esc cancel` before the model, path and provider.
+TurtleShell uses the tools offered by the local Codex CLI for your model, account, and configuration. These can include shell commands, patches, web search, image tools, skills, plugins, apps, MCP servers, and subagents. Codex applies its project trust, hooks, sandbox, and approval policies. The single-line footer shows the status and working directory on the left and the model and configured reasoning effort on the right. Your home directory appears as `~`. Long paths shorten from the left. The footer reserves space for actions such as `Esc cancel` before the model, path and provider.
 
 **Commands and edits can change files without a prompt when the active policy allows them.** Work in a trusted directory. Your model provider can receive file contents and tool output.
 

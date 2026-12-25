@@ -26,6 +26,14 @@ struct Args {
     model: Option<String>,
 
     #[arg(
+        short,
+        long,
+        value_parser = clap::builder::NonEmptyStringValueParser::new(),
+        help = "Set reasoning effort for this run (see /model in chat for available levels)"
+    )]
+    effort: Option<String>,
+
+    #[arg(
         trailing_var_arg = true,
         help = "Run one prompt and exit. Omit to open chat or read a piped prompt"
     )]
@@ -59,7 +67,7 @@ async fn main() -> Result<()> {
     };
 
     let interactive = prompt.is_none() || (stdin.is_terminal() && io::stderr().is_terminal());
-    let mut session = Session::start(cwd, args.model, interactive).await?;
+    let mut session = Session::start(cwd, args.model, args.effort, interactive).await?;
     let result = match prompt {
         Some(prompt) => run_turn(&mut session, prompt, interactive).await.map(Some),
         None => tui::run(&mut session).await.map(|()| None),
