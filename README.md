@@ -33,6 +33,8 @@ Type **`/`** at the start of an empty draft while idle to see local commands. Ke
 
 In terminals with bracketed paste, chat folds a paste of at least 10 lines into a label such as `[Pasted 128 lines]`. Shorter pastes of at least 2,000 characters use a character count. The arrow keys move across each label in one step. Backspace or Delete removes it as a unit. Sending includes the full text with line endings normalized to LF. The chat history keeps the compact label.
 
+Copy an image or take a screenshot to the clipboard, then press **Ctrl+V** in chat, including on macOS. Each paste inserts an `[Image]` label at the cursor. You can mix several images with text, send an image alone, or remove a label with Backspace or Delete. Press Enter to send. This shortcut requires a local desktop clipboard and a model that accepts images. It is unavailable over SSH. If the selected DeepSeek model accepts only text, press **Ctrl+P** to switch models without losing the draft.
+
 Type **`/new`** on its own while idle to start a fresh chat. This clears the conversation and its summary once the new thread is ready. Your provider, model, reasoning effort, working directory and Git changes stay in place.
 
 The footer shows a spinner and elapsed time while connecting or working. Chat keeps shell commands (`$`) and tool calls (`◆`) in the order they started. Each call updates in place with its status or exit code. Commands in the same shell call appear on separate lines with each pipeline kept together and one exit code for the whole call. If you scroll up during a reply, a count above the draft shows how many new lines arrived. Scroll back to the bottom to resume following the reply.
@@ -82,7 +84,7 @@ An existing `[model_providers.deepseek]` configuration can supply its own endpoi
 
 **Switches share context automatically.** Select a model and press Enter. Changing providers creates a fresh temporary thread and imports the history before switching. Your next message sends that context to the selected provider. Use `/new` before switching if you want to start without earlier context. The current chat stays active if the switch fails.
 
-The portable history includes completed questions, final replies and brief tool results such as exit codes, file paths and MCP tool names. These can contain private code or data. TurtleShell skips raw tool payloads, approval replies, unfinished turns and internal reasoning.
+The portable history includes completed questions, final replies and brief tool results such as exit codes, file paths and MCP tool names. These can contain private code or data. Pasted images appear as `[Image]` labels in portable history. Paste them again if the new provider needs to see them. TurtleShell skips raw tool payloads, approval replies, unfinished turns and internal reasoning.
 
 For long conversations, TurtleShell keeps a readable Codex compaction summary when available, along with recent exchanges. If completed exchanges exceed 256 KiB, the most recent complete exchanges remain intact, always including the latest. At a provider switch, older exchanges can trigger an additional, potentially billable summary request to the **previous provider**. This runs in an isolated ephemeral thread. If a summary is unavailable, TurtleShell keeps bounded local excerpts. Summaries and excerpts may omit details.
 
@@ -129,6 +131,7 @@ Use the mouse wheel or trackpad to scroll the pane under the pointer without cha
 | `/permissions` in idle chat | Choose Read only, Workspace or Allow All |
 | `/new` in idle chat | Start a fresh conversation with the selected model |
 | Ctrl+J | Insert a newline |
+| Ctrl+V in chat | Paste an image from the local clipboard |
 | Left / Right, Home / End | Move the cursor in chat |
 | Ctrl+U | Clear the draft |
 | Page Up / Page Down in chat | Scroll chat by one page |

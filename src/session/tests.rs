@@ -59,6 +59,54 @@ async fn turn(session: &mut Session, prompt: &str) -> Result<String> {
 }
 
 #[tokio::test]
+async fn sends_ordered_image_inputs_but_replays_only_labels() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut session = connect(
+        &dir,
+        r#"
+receive
+echo '{"id":3,"result":{"turn":{"id":"1"}}}'
+receive
+echo '{"id":4,"result":{"turn":{"id":"2"}}}'
+"#,
+    )
+    .await;
+    session
+        .start_turn_with_inputs(vec![
+            Input::Image(b"first"),
+            Input::Text(" vs ".into()),
+            Input::Image(b"second"),
+        ])
+        .await
+        .unwrap();
+    session.history.finish("answer");
+    assert_eq!(
+        session.history.items()[0]["content"],
+        json!([
+            {"type":"input_text","text":"[Image] vs [Image]"}
+        ])
+    );
+    session
+        .start_turn_with_inputs(vec![Input::Image(b"first")])
+        .await
+        .unwrap();
+    session.shutdown().await.unwrap();
+
+    let sent = requests(&dir);
+    let first = json!({"type":"image","url":"data:image/png;base64,Zmlyc3Q="});
+    assert_eq!(sent[3]["method"], "turn/start");
+    assert_eq!(
+        sent[3]["params"]["input"],
+        json!([
+            first,
+            {"type":"text","text":" vs ","text_elements":[]},
+            {"type":"image","url":"data:image/png;base64,c2Vjb25k"}
+        ])
+    );
+    assert_eq!(sent[4]["params"]["input"], json!([first]));
+}
+
+#[tokio::test]
 async fn chat_receives_each_message_and_call_but_replay_keeps_the_final_answer() {
     let dir = tempfile::tempdir().unwrap();
     let mut session = connect(&dir, "").await;
@@ -146,6 +194,11 @@ echo '{"id":14,"result":{"turn":{"id":"3"}}}'
         .await
         .unwrap();
     assert_eq!(session.info().provider.as_deref(), Some("deepseek"));
+    let error = session
+        .start_turn_with_inputs(vec![Input::Image(b"private")])
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("text only"));
     let models = session.models().await.unwrap();
     assert_eq!(
         models.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(),

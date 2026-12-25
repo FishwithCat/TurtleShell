@@ -1,6 +1,7 @@
 use std::{collections::HashMap, path::PathBuf};
 
 use anyhow::{Context, Result, ensure};
+use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -16,6 +17,11 @@ mod history;
 #[cfg(all(test, unix))]
 mod tests;
 use history::History;
+
+pub enum Input<'a> {
+    Text(String),
+    Image(&'a [u8]),
+}
 
 pub enum Update {
     Delta {
@@ -410,19 +416,39 @@ impl Session {
     }
 
     pub async fn start_turn(&mut self, text: String) -> Result<String> {
-        let response = self
-            .client
-            .call(
-                "turn/start",
-                json!({
-                    "threadId": self.thread.id,
-                    "input": [{"type":"text","text":text,"text_elements":[]}],
-                }),
-            )
-            .await?;
+        self.start_turn_with_inputs(vec![Input::Text(text)]).await
+    }
+
+    pub async fn start_turn_with_inputs(&mut self, parts: Vec<Input<'_>>) -> Result<String> {
+        let mut input = Vec::with_capacity(parts.len());
+        let mut history = String::new();
+        for part in parts {
+            match part {
+                Input::Text(text) => {
+                    history.push_str(&text);
+                    input.push(json!({"type":"text","text":text,"text_elements":[]}));
+                }
+                Input::Image(png) => {
+                    ensure!(
+                        self.thread.deepseek.is_none(),
+                        "This model accepts text only. Press Ctrl+P to select a model that supports images."
+                    );
+                    // Portable history may be replayed to a different provider.
+                    history.push_str("[Image]");
+                    let mut url = String::from("data:image/png;base64,");
+                    STANDARD.encode_string(png, &mut url);
+                    let mut image = json!({"type":"image"});
+                    image["url"] = url.into();
+                    input.push(image);
+                }
+            }
+        }
+        let mut params = json!({"threadId": self.thread.id});
+        params["input"] = Value::Array(input);
+        let response = self.client.call("turn/start", params).await?;
         let id = field(&response["turn"], "id")?.to_owned();
         self.answer = None;
-        self.history.begin(text);
+        self.history.begin(history);
         Ok(id)
     }
 

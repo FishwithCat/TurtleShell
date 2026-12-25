@@ -7,6 +7,7 @@ use ratatui::{
 use unicode_segmentation::UnicodeSegmentation;
 
 use super::{T, plain_text};
+use crate::session::Input;
 
 #[derive(Default)]
 pub(super) struct Draft {
@@ -19,7 +20,12 @@ pub(super) struct Draft {
 
 struct Paste {
     range: std::ops::Range<usize>,
-    original: String,
+    content: Content,
+}
+
+enum Content {
+    Text(String),
+    Image(Vec<u8>),
 }
 
 impl Draft {
@@ -57,28 +63,48 @@ impl Draft {
             }
             format!("[Pasted {chars} chars]")
         };
+        self.insert_paste(&label, Content::Text(text));
+    }
+
+    pub(super) fn paste_image(&mut self, png: Vec<u8>) {
+        self.insert_paste("[Image]", Content::Image(png));
+    }
+
+    fn insert_paste(&mut self, label: &str, content: Content) {
         let start = self.cursor;
         let index = self.pastes.partition_point(|p| p.range.start < start);
-        self.insert(&label);
+        self.insert(label);
         self.pastes.insert(
             index,
             Paste {
                 range: start..self.cursor,
-                original: text,
+                content,
             },
         );
     }
 
-    pub(super) fn expanded(&self) -> String {
-        let mut result = String::new();
+    pub(super) fn expanded(&self) -> Vec<Input<'_>> {
+        let mut parts = Vec::new();
+        let mut text = String::new();
         let mut start = 0;
         for paste in &self.pastes {
-            result.push_str(&self.text[start..paste.range.start]);
-            result.push_str(&paste.original);
+            text.push_str(&self.text[start..paste.range.start]);
+            match &paste.content {
+                Content::Text(original) => text.push_str(original),
+                Content::Image(png) => {
+                    if !text.is_empty() {
+                        parts.push(Input::Text(std::mem::take(&mut text)));
+                    }
+                    parts.push(Input::Image(png));
+                }
+            }
             start = paste.range.end;
         }
-        result.push_str(&self.text[start..]);
-        result
+        text.push_str(&self.text[start..]);
+        if !text.is_empty() {
+            parts.push(Input::Text(text));
+        }
+        parts
     }
 
     pub(super) fn insert(&mut self, text: &str) {

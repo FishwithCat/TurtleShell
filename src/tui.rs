@@ -34,6 +34,7 @@ mod command;
 mod diff_view;
 mod draft;
 mod history;
+mod image_paste;
 mod markdown;
 mod model_picker;
 mod picker;
@@ -178,8 +179,13 @@ async fn chat_loop<F: Future<Output = Result<Session>>>(
             event = events.next() => {
                 let event = event.context("Terminal input closed")??;
                 action = chat.connecting_input(event, action);
-                if action == Action::Quit {
-                    return Ok(());
+                match action {
+                    Action::Quit => return Ok(()),
+                    Action::PasteImage => {
+                        chat.paste_image().await;
+                        action = Action::None;
+                    }
+                    _ => {}
                 }
             }
         }
@@ -204,7 +210,8 @@ async fn chat_loop<F: Future<Output = Result<Session>>>(
                     }
                 }
             }
-            Action::Send => match session.start_turn(chat.draft.expanded()).await {
+            Action::PasteImage => chat.paste_image().await,
+            Action::Send => match session.start_turn_with_inputs(chat.draft.expanded()).await {
                 Ok(id) => chat.started(id),
                 Err(error) => chat.error(error),
             },
@@ -379,6 +386,7 @@ struct Chat {
 #[derive(Debug, PartialEq)]
 enum Action {
     Copy(String),
+    PasteImage,
     None,
     Send,
     ChooseModel,
@@ -393,6 +401,13 @@ enum Action {
 }
 
 impl Chat {
+    async fn paste_image(&mut self) {
+        match image_paste::read().await {
+            Ok(png) => self.draft.paste_image(png),
+            Err(error) => self.error(error),
+        }
+    }
+
     fn connecting_input(&mut self, event: Event, queued: Action) -> Action {
         if queued == Action::None {
             return self.handle(event);
@@ -553,6 +568,12 @@ impl Chat {
                     }
                     KeyCode::Tab | KeyCode::BackTab => self.diff.toggle_focus(),
                     code if self.diff.focused => self.diff.handle(code),
+                    KeyCode::Char('v') if ctrl || key.modifiers.contains(KeyModifiers::SUPER) => {
+                        if key.kind == KeyEventKind::Press {
+                            self.slash = Default::default();
+                            return Action::PasteImage;
+                        }
+                    }
                     KeyCode::Char('p') if ctrl && self.turn_id.is_none() => {
                         return Action::ChooseModel;
                     }
@@ -961,6 +982,7 @@ impl Chat {
             for (key, label) in [
                 ("Shift+Tab", " permissions · "),
                 ("Ctrl+P", " model/effort · "),
+                ("Ctrl+V", " image · "),
             ] {
                 if right.width() + key.width() + label.width() <= remaining {
                     right
@@ -1075,7 +1097,7 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
-    use crate::session::{Activity, ActivityState};
+    use crate::session::{Activity, ActivityState, Input};
     use crossterm::event::{KeyEvent, MouseEvent};
     use ratatui::style::Modifier;
     use ratatui::{Terminal, backend::TestBackend};
@@ -1215,6 +1237,70 @@ mod tests {
         assert_eq!(chat.handle(key(KeyCode::Enter)), Action::None);
     }
 
+    fn expanded_text(draft: &Draft) -> String {
+        let mut input = draft.expanded();
+        assert_eq!(input.len(), 1);
+        let Input::Text(text) = input.pop().unwrap() else {
+            panic!("Expected a text-only draft");
+        };
+        text
+    }
+
+    #[test]
+    fn images_keep_their_position_among_text_and_folded_pastes() {
+        let mut chat = Chat::default();
+        chat.draft.insert("图[Image]");
+        let long = "line\n".repeat(20);
+        chat.handle(Event::Paste(long.clone()));
+        chat.draft.paste_image(vec![2]);
+        chat.handle(key(KeyCode::Left));
+        chat.draft.paste_image(vec![1]);
+        chat.draft.insert("和");
+        assert_eq!(
+            chat.draft.text,
+            "图[Image][Pasted 20 lines][Image]和[Image]"
+        );
+        assert!(matches!(
+            chat.draft.expanded().as_slice(),
+            [Input::Text(text), Input::Image([1]), Input::Text(and), Input::Image([2])]
+                if text == &format!("图[Image]{long}") && and == "和"
+        ));
+        chat.handle(key(KeyCode::Delete));
+        chat.handle(key(KeyCode::Left));
+        chat.handle(key(KeyCode::Backspace));
+        assert_eq!(expanded_text(&chat.draft), format!("图[Image]{long}和"));
+    }
+
+    #[test]
+    fn image_only_drafts_can_be_queued_and_cleared() {
+        let mut chat = Chat::default();
+        let paste = Event::Key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::CONTROL));
+        assert_eq!(
+            chat.connecting_input(paste.clone(), Action::None),
+            Action::PasteImage
+        );
+        chat.draft.paste_image(vec![1]);
+        let queued = chat.connecting_input(key(KeyCode::Enter), Action::None);
+        assert_eq!(queued, Action::Send);
+        assert_eq!(chat.connecting_input(paste.clone(), queued), Action::Send);
+        assert!(matches!(
+            chat.draft.expanded().as_slice(),
+            [Input::Image([1])]
+        ));
+        chat.started("id".into());
+        assert!(chat.draft.expanded().is_empty());
+        assert!(render(&mut chat, 80, 12).join("\n").contains("[Image]"));
+        assert_eq!(chat.handle(paste.clone()), Action::PasteImage);
+        chat.draft.paste_image(vec![2]);
+        chat.handle(Event::Key(KeyEvent::new(
+            KeyCode::Char('u'),
+            KeyModifiers::CONTROL,
+        )));
+        assert!(chat.draft.expanded().is_empty());
+        chat.diff.focused = true;
+        assert_eq!(chat.handle(paste), Action::None);
+    }
+
     #[test]
     fn folded_pastes_remain_distinct_and_move_and_delete_atomically() {
         let mut chat = Chat::default();
@@ -1229,24 +1315,24 @@ mod tests {
             chat.draft.text,
             format!("{literal}[Pasted 128 lines][Pasted 128 lines]")
         );
-        assert_eq!(chat.draft.expanded(), format!("{literal}{a}{b}"));
+        assert_eq!(expanded_text(&chat.draft), format!("{literal}{a}{b}"));
         chat.handle(key(KeyCode::Right));
         chat.handle(key(KeyCode::Backspace));
-        assert_eq!(chat.draft.expanded(), format!("{literal}{a}"));
+        assert_eq!(expanded_text(&chat.draft), format!("{literal}{a}"));
         chat.handle(key(KeyCode::Home));
         chat.handle(key(KeyCode::Delete));
         chat.handle(key(KeyCode::Char('好')));
         chat.handle(key(KeyCode::End));
         chat.handle(key(KeyCode::Left));
         chat.handle(key(KeyCode::Delete));
-        assert_eq!(chat.draft.expanded(), "好[Pasted 128 lines]");
+        assert_eq!(expanded_text(&chat.draft), "好[Pasted 128 lines]");
         chat.handle(Event::Paste("文".repeat(2000)));
         assert!(chat.draft.text.ends_with("[Pasted 2000 chars]"));
         chat.handle(Event::Key(KeyEvent::new(
             KeyCode::Char('u'),
             KeyModifiers::CONTROL,
         )));
-        assert_eq!(chat.draft.expanded(), "");
+        assert!(chat.draft.expanded().is_empty());
     }
 
     #[test]
@@ -1262,11 +1348,11 @@ mod tests {
             chat.connecting_input(key(KeyCode::Backspace), queued),
             Action::Send
         );
-        assert_eq!(chat.draft.expanded(), format!("x\ny\n{text}"));
+        assert_eq!(expanded_text(&chat.draft), format!("x\ny\n{text}"));
         chat.started("t".into());
         let screen = render(&mut chat, 80, 12).join("\n");
         assert!(screen.contains("[Pasted 128 lines]") && !screen.contains("unabridged"));
-        assert_eq!(chat.draft.expanded(), "");
+        assert!(chat.draft.expanded().is_empty());
     }
 
     #[test]
