@@ -4,12 +4,11 @@ TurtleShell is a Rust terminal client for Codex. Use it to run commands, edit fi
 
 ## Quick start
 
-Build with Rust and Cargo. To run TurtleShell, install the [Codex CLI](https://github.com/openai/codex) and make sure `codex` is on your `PATH`. TurtleShell starts a local `codex app-server` process for each session and communicates over standard input and output. The CLI provides the tools and their runtime helpers. Tested with Codex CLI 0.178.0.
+Build with Rust and Cargo. TurtleShell starts a local `codex app-server` process for each session and communicates over standard input and output. It looks for the desktop CLI at `CODEX_APP_RUNTIME_CLI_PATH`, then inside `/Applications/ChatGPT.app` on macOS, then uses `codex` on your `PATH`. Set `TSH_CODEX` to an executable path to override this order. Use `TSH_CODEX=codex tsh` to select the CLI on your `PATH`.
 
-Check the CLI and install `tsh` from the TurtleShell repository. Make sure Cargo’s binary directory (usually `~/.cargo/bin`) is on your `PATH`.
+If you don't have the desktop CLI, install the [Codex CLI](https://github.com/openai/codex). Install `tsh` from the TurtleShell repository. Make sure Cargo’s binary directory (usually `~/.cargo/bin`) is on your `PATH`.
 
 ```sh
-codex --version
 cargo install --path . --locked
 ```
 
@@ -21,6 +20,8 @@ Start a chat from the directory you want to work in. The agent works in the dire
 cd /path/to/project
 tsh
 ```
+
+You can type while the footer shows `connecting…`. Press Enter to queue your message for delivery when Codex is ready. Esc cancels the queued message and returns to editing. Ctrl+C exits immediately during startup.
 
 Your messages start with a cyan `❯`. The agent’s replies stream beside a green `●`. Chat highlights Markdown headings, bold text and inline code in replies. Fenced code blocks have a vertical line along the left edge. You can draft a follow-up while the agent works and send it once the turn ends. The agent keeps the conversation in memory until you exit.
 

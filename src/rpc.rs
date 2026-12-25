@@ -1,5 +1,10 @@
 //! Codex app-server uses one JSON-RPC message per line, without a jsonrpc field.
-use std::{collections::VecDeque, path::Path, process::Stdio, time::Duration};
+use std::{
+    collections::VecDeque,
+    path::{Path, PathBuf},
+    process::Stdio,
+    time::Duration,
+};
 
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
@@ -27,9 +32,33 @@ pub struct Client {
     events: VecDeque<Value>,
 }
 
+fn codex_path() -> PathBuf {
+    if let Some(path) = std::env::var_os("TSH_CODEX").filter(|p| !p.is_empty()) {
+        return path.into();
+    }
+    // Prefer the desktop runtime so both clients use the same model cache version.
+    if let Some(path) = std::env::var_os("CODEX_APP_RUNTIME_CLI_PATH").map(PathBuf::from)
+        && path.is_absolute()
+        && path.is_file()
+    {
+        return path;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let bundled = Path::new(
+            "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex",
+        );
+        if bundled.is_file() {
+            return bundled.into();
+        }
+    }
+    "codex".into()
+}
+
 impl Client {
     pub async fn start(cwd: &Path, interactive: bool) -> Result<Self> {
-        let mut command = Command::new("codex");
+        let executable = codex_path();
+        let mut command = Command::new(&executable);
         command.args(["app-server", "--listen", "stdio://"]);
         let api_key = std::env::var("CODEX_API_KEY")
             .ok()
@@ -46,9 +75,10 @@ impl Client {
             .stderr(Stdio::piped())
             .kill_on_drop(true)
             .spawn()
-            .context(
-                "Failed to start codex app-server. Install the Codex CLI and put codex on PATH",
-            )?;
+            .with_context(|| format!(
+                "Failed to start {} app-server. Install the Codex CLI or set TSH_CODEX to its path",
+                executable.display()
+            ))?;
 
         // Drain stderr separately so server logs can't corrupt the terminal or block stdout.
         let mut stderr = child.stderr.take().unwrap();

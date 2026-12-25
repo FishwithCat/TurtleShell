@@ -17,7 +17,7 @@ fn run(server: &str, key: Option<&str>) -> (Output, Vec<Value>) {
 
 fn run_with_args(server: &str, key: Option<&str>, args: &[&str]) -> (Output, Vec<Value>) {
     let dir = tempfile::tempdir().unwrap();
-    let codex = dir.path().join("codex");
+    let codex = dir.path().join("desktop-codex");
     fs::write(
         &codex,
         format!(
@@ -37,11 +37,13 @@ receive
         ),
     )
     .unwrap();
-    fs::set_permissions(codex, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::set_permissions(&codex, fs::Permissions::from_mode(0o755)).unwrap();
     let mut command = Command::new(env!("CARGO_BIN_EXE_tsh"));
     command
         .current_dir(dir.path())
         .env("PATH", dir.path())
+        .env_remove("TSH_CODEX")
+        .env("CODEX_APP_RUNTIME_CLI_PATH", &codex)
         .env_remove("CODEX_API_KEY");
     if let Some(key) = key {
         command.env("CODEX_API_KEY", key);
@@ -187,11 +189,13 @@ echo '{"id":2,"error":{"code":-32602,"message":"unknown model"}}'
 }
 
 #[test]
-fn reports_a_missing_local_cli() {
+fn explicit_path_override_reports_a_missing_local_cli() {
     let empty = tempfile::tempdir().unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_tsh"))
         .arg("hello")
         .env("PATH", empty.path())
+        .env("CODEX_APP_RUNTIME_CLI_PATH", "/bin/sh")
+        .env("TSH_CODEX", "codex")
         .output()
         .unwrap();
     assert!(!output.status.success());

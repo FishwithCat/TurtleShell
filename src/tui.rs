@@ -63,22 +63,31 @@ pub fn read_hidden_line() -> Result<String> {
     result
 }
 
-pub async fn run(session: &mut Session) -> Result<()> {
+pub async fn run(start: impl Future<Output = Result<Session>>) -> Result<()> {
+    let mut connected = None;
     let result = async {
         let mut terminal = ratatui::try_init()?;
         execute!(stdout(), EnableBracketedPaste, EnableMouseCapture)?;
-        chat_loop(&mut terminal, session).await
+        chat_loop(&mut terminal, start, &mut connected).await
     }
     .await;
     let input = execute!(stdout(), DisableMouseCapture, DisableBracketedPaste);
     let restore = ratatui::try_restore();
+    let shutdown = match connected {
+        Some(session) => session.shutdown().await,
+        None => Ok(()),
+    };
     result?;
     input?;
     restore?;
-    Ok(())
+    shutdown.context("Failed to close the Codex session")
 }
 
-async fn chat_loop(terminal: &mut DefaultTerminal, session: &mut Session) -> Result<()> {
+async fn chat_loop(
+    terminal: &mut DefaultTerminal,
+    start: impl Future<Output = Result<Session>>,
+    connected: &mut Option<Session>,
+) -> Result<()> {
     // Mouse capture also reports every pointer movement. Only redraw for wheel input.
     let mut events = EventStream::new().try_filter(|event| {
         ready(match event {
@@ -87,52 +96,72 @@ async fn chat_loop(terminal: &mut DefaultTerminal, session: &mut Session) -> Res
         })
     });
     let mut chat = Chat::default();
+    // Keep one startup future alive across redraws. Quitting drops it and its child process.
+    let mut start = std::pin::pin!(start);
+    let mut action = Action::None;
+    let session = loop {
+        terminal.draw(|frame| chat.draw_connecting(frame, &action))?;
+        tokio::select! {
+            result = &mut start => break connected.insert(result?),
+            event = events.next() => {
+                let event = event.context("Terminal input closed")??;
+                action = chat.connecting_input(event, action);
+                if action == Action::Quit {
+                    return Ok(());
+                }
+            }
+        }
+    };
+
     let mut changes = std::pin::pin!(crate::diff::watch(session.info.cwd.clone()));
     loop {
-        terminal.draw(|frame| chat.draw(frame, &session.info))?;
-        tokio::select! {
-            event = events.next() => match chat.handle(event.context("Terminal input closed")??) {
-                Action::Quit => return Ok(()),
-                Action::Cancel => {
-                    if let Some(id) = &chat.turn_id {
-                        match session.interrupt(id).await {
-                            Ok(()) => chat.status = STOPPING.into(),
-                            Err(error) => chat.error(error),
-                        }
-                    }
-                }
-                Action::Send => {
-                    match session.start_turn(chat.draft.text.clone()).await {
-                        Ok(id) => chat.started(id),
+        match action {
+            Action::Quit => return Ok(()),
+            Action::Cancel => {
+                if let Some(id) = &chat.turn_id {
+                    match session.interrupt(id).await {
+                        Ok(()) => chat.status = STOPPING.into(),
                         Err(error) => chat.error(error),
                     }
                 }
-                Action::ChooseModel => {
-                    let models = session.models().await;
-                    match models.and_then(|models| ModelPicker::new(models, &session.info)) {
-                        Ok(picker) => chat.picker = Some(picker),
-                        Err(error) => chat.error(error),
-                    }
-                }
-                Action::ApplyModel(model, effort) => {
-                    if let Err(error) = session.set_model(model, effort).await {
-                        chat.error(error);
-                    }
-                }
-                Action::Respond(id, response) => {
-                    if let Err(error) = session.respond(id, response).await {
-                        chat.error(error);
-                    }
-                }
-                Action::None => {}
+            }
+            Action::Send => match session.start_turn(chat.draft.text.clone()).await {
+                Ok(id) => chat.started(id),
+                Err(error) => chat.error(error),
             },
-            Some(result) = changes.next() => chat.diff.update(result),
+            Action::ChooseModel => {
+                let models = session.models().await;
+                match models.and_then(|models| ModelPicker::new(models, &session.info)) {
+                    Ok(picker) => chat.picker = Some(picker),
+                    Err(error) => chat.error(error),
+                }
+            }
+            Action::ApplyModel(model, effort) => {
+                if let Err(error) = session.set_model(model, effort).await {
+                    chat.error(error);
+                }
+            }
+            Action::Respond(id, response) => {
+                if let Err(error) = session.respond(id, response).await {
+                    chat.error(error);
+                }
+            }
+            Action::None => {}
+        }
+        terminal.draw(|frame| chat.draw(frame, &session.info))?;
+        action = tokio::select! {
+            event = events.next() => chat.handle(event.context("Terminal input closed")??),
+            Some(result) = changes.next() => {
+                chat.diff.update(result);
+                Action::None
+            }
             event = session.next_event() => {
                 if let Some(update) = session.handle_event(event?, chat.turn_id.as_deref()).await? {
                     chat.update(update);
                 }
+                Action::None
             }
-        }
+        };
     }
 }
 
@@ -209,6 +238,47 @@ enum Action {
 }
 
 impl Chat {
+    fn connecting_input(&mut self, event: Event, queued: Action) -> Action {
+        if queued == Action::None {
+            return self.handle(event);
+        }
+        // Freeze the queued draft so later keystrokes cannot change what gets sent.
+        if let Event::Key(key) = event
+            && key.kind != KeyEventKind::Release
+        {
+            match key.code {
+                KeyCode::Esc => return Action::None,
+                KeyCode::Char('c' | 'd') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    return Action::Quit;
+                }
+                _ => {}
+            }
+        }
+        queued
+    }
+
+    fn chat_area(frame: &mut Frame) -> Option<[Rect; 2]> {
+        let area = frame.area().inner(Margin::new(1, 0));
+        if area.width < 4 || area.height < 7 {
+            frame.render_widget("Resize terminal", area);
+            return None;
+        }
+        Some(Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).areas(area))
+    }
+
+    fn draw_connecting(&self, frame: &mut Frame, queued: &Action) {
+        let Some([body, footer]) = Self::chat_area(frame) else {
+            return;
+        };
+        self.draw_input(frame, body, 1);
+        let status = match queued {
+            Action::Send => "● message queued · Esc cancel · connecting…",
+            Action::ChooseModel => "● model picker queued · Esc cancel · connecting…",
+            _ => "○ connecting…",
+        };
+        frame.render_widget(status.cyan(), footer);
+    }
+
     fn scroll_text(&mut self, code: KeyCode) {
         let (offset, bottom) = if self.prompts.is_empty() {
             (&mut self.scroll, self.bottom)
@@ -389,13 +459,9 @@ impl Chat {
 
     fn draw(&mut self, frame: &mut Frame, info: &SessionInfo) {
         self.diff_area = Rect::default();
-        let area = frame.area().inner(Margin::new(1, 0));
-        if area.width < 4 || area.height < 7 {
-            frame.render_widget("Resize terminal", area);
+        let Some([area, footer]) = Self::chat_area(frame) else {
             return;
-        }
-        let [area, footer] =
-            Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).areas(area);
+        };
         let show_diff = self.diff.focused || !self.diff.is_empty();
         let side_by_side = show_diff && frame.area().width >= 180;
         let stacked = show_diff && !side_by_side && area.height >= 17 && area.width >= 38;
@@ -848,6 +914,58 @@ mod tests {
 
     fn key(code: KeyCode) -> Event {
         Event::Key(KeyEvent::new(code, KeyModifiers::NONE))
+    }
+
+    #[test]
+    fn connecting_accepts_input_and_freezes_a_queued_message_until_cancelled() {
+        let mut chat = Chat::default();
+        let mut action = chat.connecting_input(Event::Paste("hello".into()), Action::None);
+        assert_eq!(action, Action::None);
+        action = chat.connecting_input(key(KeyCode::Enter), action);
+        for event in [
+            key(KeyCode::Enter),
+            Event::Paste("extra".into()),
+            key(KeyCode::Backspace),
+        ] {
+            action = chat.connecting_input(event, action);
+            assert_eq!(action, Action::Send);
+        }
+        let mut terminal = Terminal::new(TestBackend::new(80, 12)).unwrap();
+        terminal
+            .draw(|frame| chat.draw_connecting(frame, &action))
+            .unwrap();
+        let screen: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(screen.contains("hello"));
+        assert!(screen.contains("message queued"));
+        action = chat.connecting_input(key(KeyCode::Esc), action);
+        assert_eq!(action, Action::None);
+        assert_eq!(
+            chat.connecting_input(key(KeyCode::Char('!')), action),
+            Action::None
+        );
+        assert_eq!(chat.draft.text, "hello!");
+        assert_eq!(
+            chat.connecting_input(key(KeyCode::Esc), Action::None),
+            Action::Quit
+        );
+    }
+
+    #[test]
+    fn connecting_defers_the_picker_and_allows_immediate_exit() {
+        let mut chat = Chat::default();
+        let ctrl = |c| Event::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL));
+        chat.draft.insert("draft");
+        let queued = chat.connecting_input(ctrl('p'), Action::None);
+        assert_eq!(queued, Action::ChooseModel);
+        assert_eq!(chat.draft.text, "draft");
+        assert_eq!(chat.connecting_input(ctrl('c'), queued), Action::Quit);
+        assert_eq!(chat.connecting_input(ctrl('c'), Action::Send), Action::Quit);
     }
 
     fn wheel(kind: MouseEventKind, column: u16, row: u16) -> Event {

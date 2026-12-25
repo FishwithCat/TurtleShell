@@ -56,28 +56,22 @@ async fn main() -> Result<()> {
     let args = Args::parse();
     let cwd = std::env::current_dir().context("Failed to determine the working directory")?;
     let stdin = io::stdin();
-    let prompt = if args.prompt.is_empty() && stdin.is_terminal() {
+    if args.prompt.is_empty() && stdin.is_terminal() {
         ensure!(
             io::stdout().is_terminal(),
             "Chat requires a terminal. Provide a prompt or pipe one into standard input."
         );
-        None
-    } else {
-        Some(read_prompt(&args.prompt, stdin.lock())?)
-    };
+        return tui::run(Session::start(cwd, args.model, args.effort, true)).await;
+    }
 
-    let interactive = prompt.is_none() || (stdin.is_terminal() && io::stderr().is_terminal());
+    let prompt = read_prompt(&args.prompt, stdin.lock())?;
+    let interactive = stdin.is_terminal() && io::stderr().is_terminal();
     let mut session = Session::start(cwd, args.model, args.effort, interactive).await?;
-    let result = match prompt {
-        Some(prompt) => run_turn(&mut session, prompt, interactive).await.map(Some),
-        None => tui::run(&mut session).await.map(|()| None),
-    };
+    let result = run_turn(&mut session, prompt, interactive).await;
     let shutdown = session.shutdown().await;
     let answer = result?;
     shutdown.context("Failed to close the Codex session")?;
-    if let Some(answer) = answer {
-        writeln!(io::stdout().lock(), "{answer}")?;
-    }
+    writeln!(io::stdout().lock(), "{answer}")?;
     Ok(())
 }
 
