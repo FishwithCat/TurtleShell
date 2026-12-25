@@ -23,7 +23,7 @@ tsh
 
 You can type while the footer shows `connecting…`. Press Enter to queue your message for delivery when Codex is ready. Esc cancels the queued message and returns to editing. Ctrl+C exits immediately during startup.
 
-Your messages start with `❯` on a lightly shaded row. The agent’s replies stream beside a green `●`. Chat highlights Markdown headings, bold text, file paths and inline code in replies. Fenced code blocks have their own background and basic syntax highlighting for common language tags. You can draft a follow-up while the agent works and send it once the turn ends. The agent keeps the conversation in memory until you start a new chat or exit.
+Your messages start with `❯` on the terminal’s default background. The input field uses the same background, with a thin line above and below the draft. It grows from one to three lines as you type. The agent’s replies stream beside a green `●`. Chat highlights Markdown headings, bold text, file paths and inline code in replies. Fenced code blocks have their own background and basic syntax highlighting for common language tags. You can draft a follow-up while the agent works and send it once the turn ends. The agent keeps the conversation in memory until you start a new chat or exit.
 
 Type **`/`** at the start of an empty draft while idle to see local commands. Keep typing to filter, use **↑ / ↓** to select, **Tab** to complete or **Enter** to run the highlighted command. **Esc** closes the list and keeps your draft. Unmatched paths such as `/tmp/log.txt` remain ordinary messages.
 

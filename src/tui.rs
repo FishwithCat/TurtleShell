@@ -308,8 +308,7 @@ impl Role {
 
     fn style(self) -> Style {
         match self {
-            Self::User => T.panel(T.surface),
-            Self::Agent => Style::new(),
+            Self::User | Self::Agent => Style::new(),
             Self::Command | Self::Status => Style::new().fg(T.muted),
             Self::Error => Style::new().fg(T.error),
         }
@@ -669,7 +668,7 @@ impl Chat {
             return;
         }
         let history = menu_area;
-        let history = if side_by_side {
+        let mut history = if side_by_side {
             let [chat, divider, diff] = Layout::horizontal([
                 Constraint::Percentage(34),
                 Constraint::Length(2),
@@ -695,6 +694,10 @@ impl Chat {
         } else {
             history
         };
+        // Leave space above the top rule without hiding the last visible message.
+        if history.height > 1 {
+            history.height -= 1;
+        }
         let unread = self.draw_history(frame, history, wrap_status);
         if unread > 0 {
             let label = if unread == 1 {
@@ -702,14 +705,14 @@ impl Chat {
             } else {
                 format!("↓ {unread} new lines")
             };
-            let label = if label.width() <= area.width as usize {
+            let label = if label.width() <= history.width as usize {
                 label
             } else {
                 format!("↓ {unread}")
             };
             frame.render_widget(
                 Line::from(label).fg(T.accent).right_aligned(),
-                Rect::new(area.x, menu_area.bottom(), area.width, 1),
+                Rect::new(history.x, history.bottom(), history.width, 1),
             );
         }
         self.draw_slash(frame, menu_area);
@@ -727,28 +730,17 @@ impl Chat {
         ])
         .areas(area);
 
+        let rules = Block::new()
+            .borders(Borders::TOP | Borders::BOTTOM)
+            .border_style(Style::new().fg(T.rule));
         let [marker, editor] = Layout::horizontal([Constraint::Length(2), Constraint::Min(1)])
-            .areas(input.inner(Margin::new(0, 1)));
+            .areas(rules.inner(input));
+        frame.render_widget(rules, input);
         if self.diff.focused || self.picker.is_some() {
-            frame.buffer_mut().set_style(input, T.panel(T.surface));
             frame.render_widget("❯".fg(T.muted), marker);
             frame.render_widget(draft.fg(T.muted), editor);
         } else {
-            frame.buffer_mut().set_style(input, T.panel(T.wash));
             frame.render_widget(Role::User.icon(), marker);
-            // IME preedit can erase trailing cells without changing Ratatui's
-            // cached frame. Alternate the invisible foreground of padding on
-            // each Unicode commit so the backend repaints it, even across wraps.
-            if self.draft.tail_phase && T.wash != Color::Reset {
-                for (line, mut tail) in draft.lines.iter().zip(editor.rows()) {
-                    let used = line.width().min(tail.width as usize) as u16;
-                    tail.x += used;
-                    tail.width -= used;
-                    frame
-                        .buffer_mut()
-                        .set_style(tail, Style::new().fg(Color::Reset));
-                }
-            }
             frame.render_widget(draft, editor);
             frame.set_cursor_position(Position::new(editor.x + cursor.x, editor.y + cursor.y));
         }
@@ -1145,7 +1137,7 @@ mod tests {
     }
 
     #[test]
-    fn soft_surfaces_fill_wrapped_rows_and_keep_the_editor_cursor() {
+    fn only_code_blocks_are_shaded_in_chat() {
         let mut chat = Chat::default();
         chat.messages.push((Role::User, "question".into()));
         chat.messages
@@ -1157,18 +1149,21 @@ mod tests {
             .unwrap();
         let b = terminal.backend().buffer();
         for (row, color) in [
-            (0, T.surface),
+            (0, Color::Reset),
             (2, Color::Reset),
             (3, T.surface),
             (4, Color::Reset),
-            (10, T.wash),
-            (12, T.wash),
+            (10, Color::Reset),
+            (11, Color::Reset),
+            (12, Color::Reset),
         ] {
             assert_eq!(b[(58, row)].bg, color);
         }
-        assert_eq!(b[(3, 0)].fg, T.ink);
+        assert_eq!(b[(1, 0)].fg, T.accent);
+        assert!((1..59).all(|x| b[(x, 0)].bg == Color::Reset));
+        assert_eq!(b[(3, 0)].fg, Color::Reset);
         assert_eq!(b[(9, 3)].fg, T.ink);
-        assert_eq!(b[(3, 11)].fg, T.ink);
+        assert_eq!(b[(3, 11)].fg, Color::Reset);
         assert!((10..=12).all(|y| b[(0, y)].symbol() == " "));
         assert_eq!(b[(3, 11)].symbol(), "中");
         assert_eq!(
@@ -1220,15 +1215,15 @@ mod tests {
         });
         render(&mut chat, 80, 12);
         chat.handle(key(KeyCode::PageUp));
-        assert!(!render(&mut chat, 80, 12)[8].contains('↓'));
+        assert!(!render(&mut chat, 80, 12)[7].contains('↓'));
         chat.update(Update::Delta {
             item_id: "i".into(),
             text: "extra\n".repeat(3),
         });
-        assert!(render(&mut chat, 80, 12)[8].contains("↓ 3 new lines"));
+        assert!(render(&mut chat, 80, 12)[7].contains("↓ 3 new lines"));
         chat.handle(key(KeyCode::PageDown));
         chat.handle(key(KeyCode::PageDown));
-        assert!(!render(&mut chat, 80, 12)[8].contains('↓'));
+        assert!(!render(&mut chat, 80, 12)[7].contains('↓'));
         chat.update(Update::Finished(Ok("done".into())));
         assert!(chat.busy_since.is_none());
         assert!(render(&mut chat, 80, 12)[11].contains("○ idle"));
@@ -1530,7 +1525,7 @@ mod tests {
         let mut chat = Chat::default();
         let screen = render(&mut chat, 80, 12);
         assert!(!screen.join("\n").contains("TurtleShell"));
-        assert!(screen[10].trim().is_empty());
+        assert_eq!(screen[10].trim(), "─".repeat(78));
         assert!(
             screen[11]
                 .trim_start()
@@ -1549,7 +1544,7 @@ mod tests {
         let screen = render(&mut chat, 80, 12);
         assert!(screen[0].contains("❯ test"));
         assert_eq!(screen[2].trim(), "$ cargo test --locked");
-        assert!(screen[8].trim().is_empty());
+        assert!(screen[7].trim().is_empty());
         assert!(animated_status(&screen[11]).starts_with("working · /work/project"));
         assert_eq!(screen.join("\n").matches("$ cargo test").count(), 1);
 
@@ -1632,7 +1627,7 @@ mod tests {
         assert_eq!(buffer[(1, 0)].symbol(), "❯");
         assert_eq!(buffer[(1, 0)].fg, T.accent);
         assert!(buffer[(1, 0)].modifier.contains(Modifier::BOLD));
-        assert_eq!(buffer[(3, 0)].fg, T.ink);
+        assert_eq!(buffer[(3, 0)].fg, Color::Reset);
         assert!(!buffer[(3, 0)].modifier.contains(Modifier::BOLD));
         assert_eq!(buffer[(1, 2)].symbol(), "●");
         assert_eq!(buffer[(1, 2)].fg, T.success);
@@ -1735,6 +1730,9 @@ mod tests {
         ));
         chat.draft.insert("keep typing");
         let before = render(&mut chat, 144, 33);
+        assert!(before[27].contains("line 59"));
+        assert!(before[28].trim().is_empty());
+        assert!(before[30].contains("❯ keep typing"));
         chat.handle(wheel(MouseEventKind::ScrollUp, 42, 12));
         let after = render(&mut chat, 144, 33);
         assert_eq!(chat.scroll, chat.bottom - 1);
@@ -1821,7 +1819,7 @@ mod tests {
     }
 
     #[test]
-    fn compact_list_leaves_seventeen_chat_rows_and_dims_only_the_inactive_draft() {
+    fn compact_list_leaves_sixteen_chat_rows_and_dims_only_the_inactive_draft() {
         let mut chat = chat_with_diff();
         chat.draft.insert("draft");
         let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
@@ -1829,10 +1827,10 @@ mod tests {
             .draw(|f| chat.draw(f, &session_info(), None))
             .unwrap();
         assert_eq!(chat.diff_area.height, 2);
-        assert_eq!(chat.page + 1, 17);
+        assert_eq!(chat.page + 1, 16);
         let b = terminal.backend().buffer();
         assert_eq!(b[(1, 21)].fg, T.accent);
-        assert_eq!(b[(3, 21)].fg, T.ink);
+        assert_eq!(b[(3, 21)].fg, Color::Reset);
         chat.handle(key(KeyCode::Tab));
         terminal
             .draw(|f| chat.draw(f, &session_info(), None))
@@ -1843,7 +1841,7 @@ mod tests {
         assert_eq!(b[(1, 21)].fg, T.muted);
         assert_eq!(b[(3, 21)].fg, T.muted);
         assert!(!b[(3, 21)].modifier.contains(Modifier::DIM));
-        assert_eq!(b[(3, 21)].bg, T.surface);
+        assert_eq!(b[(3, 21)].bg, Color::Reset);
         assert!((20..=22).all(|y| b[(0, y)].symbol() == " "));
         assert_eq!(chat.draft.text, "draft");
     }
@@ -1858,7 +1856,7 @@ mod tests {
         assert_eq!(chat.diff_area, Rect::new(1, 0, 118, 2));
         assert!(before[0].contains("Git diff · 1 file") && before[0].contains("Tab files"));
         assert_eq!(before[2].trim(), "─".repeat(118));
-        assert!(before[25].contains("latest reply"));
+        assert!(before[24].contains("latest reply"));
         assert!(before[27].contains("❯ first") && before[29].contains("third"));
 
         chat.handle(key(KeyCode::Tab));
@@ -1871,11 +1869,11 @@ mod tests {
         chat.handle(key(KeyCode::Right));
         let expanded = render(&mut chat, 120, 32);
         assert_eq!(chat.diff_area.height, 20);
-        assert_eq!(expanded[25..31], focused[25..31]);
+        assert_eq!(expanded[24..31], focused[24..31]);
         chat.handle(key(KeyCode::Tab));
         let inline = render(&mut chat, 120, 32);
         assert_eq!(chat.diff_area.height, 15);
-        assert_eq!(inline[25..31], before[25..31]);
+        assert_eq!(inline[24..31], before[24..31]);
         chat.handle(key(KeyCode::Tab));
         chat.handle(key(KeyCode::Left));
         chat.handle(key(KeyCode::Tab));
@@ -1921,9 +1919,13 @@ mod tests {
                     .unwrap();
                 let b = terminal.backend().buffer();
                 assert_eq!(b[(1, y)].symbol(), "❯");
-                let bg = if chat.diff.focused { T.surface } else { T.wash };
-                for row in y - 1..=y + 1 {
-                    assert!((1..width - 1).all(|col| b[(col, row)].bg == bg));
+                for x in 1..width - 1 {
+                    assert_eq!(b[(x, y)].bg, Color::Reset);
+                    for row in [y - 1, y + 1] {
+                        assert_eq!(b[(x, row)].symbol(), "─");
+                        assert_eq!(b[(x, row)].fg, T.rule);
+                        assert_eq!(b[(x, row)].bg, Color::Reset);
+                    }
                 }
                 assert!(chat.diff_area.bottom() < y);
             }
@@ -1933,9 +1935,7 @@ mod tests {
     }
 
     #[test]
-    fn ime_commits_repaint_the_trailing_input_background() {
-        use ratatui::{backend::Backend, buffer::Cell};
-
+    fn ime_commits_keep_the_cursor_between_the_input_rules() {
         let mut chat = Chat::default();
         let mut terminal = Terminal::new(TestBackend::new(80, 12)).unwrap();
         terminal
@@ -1946,20 +1946,15 @@ mod tests {
             (key(KeyCode::Char('文')), 7),
             (Event::Paste("输入".into()), 11),
         ] {
-            // Simulate an IME clearing the right edge behind Ratatui's back.
-            let blank = Cell::default();
-            terminal
-                .backend_mut()
-                .draw((62..79).map(|col| (col, 9, &blank)))
-                .unwrap();
             chat.handle(event);
             terminal
                 .draw(|f| chat.draw(f, &session_info(), None))
                 .unwrap();
             terminal.backend_mut().assert_cursor_position((x, 9));
             let buffer = terminal.backend().buffer();
-            assert!((x..79).all(|col| buffer[(col, 9)].bg == T.wash));
-            assert_eq!(buffer[(79, 9)].bg, Color::Reset);
+            assert!((1..79).all(|col| buffer[(col, 9)].bg == Color::Reset));
+            assert_eq!(buffer[(x, 8)].symbol(), "─");
+            assert_eq!(buffer[(x, 10)].symbol(), "─");
         }
         assert_eq!(chat.draft.text, "中文输入");
     }
