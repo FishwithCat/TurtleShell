@@ -3,6 +3,7 @@ use std::future::ready;
 use std::io::stdout;
 use std::mem;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use crossterm::event::{
@@ -13,12 +14,12 @@ use crossterm::execute;
 use futures_util::{StreamExt, TryStreamExt};
 use ratatui::{
     DefaultTerminal, Frame,
+    buffer::Buffer,
     layout::{Constraint, Layout, Margin, Position, Rect},
     style::{Color, Style, Stylize},
-    text::{Line, Span, Text},
+    text::{Line, Span},
     widgets::{Block, Borders, Paragraph, Wrap},
 };
-use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
 use crate::{
@@ -31,10 +32,15 @@ use crate::{
 
 mod command;
 mod diff_view;
+mod draft;
 mod markdown;
 mod model_picker;
+mod slash;
+mod theme;
 use diff_view::DiffView;
+use draft::Draft;
 use model_picker::ModelPicker;
+use theme::THEME as T;
 
 // Single-prompt mode normally uses echoed terminal input. Keep secrets off screen.
 pub fn read_hidden_line() -> Result<String> {
@@ -75,8 +81,8 @@ async fn request_key(
             let area = frame.area().inner(Margin::new(1, 0));
             let content = vec![
                 Line::from("DeepSeek API Key".bold()),
-                Line::from("Used only for this run. Enter to continue, Esc to cancel.".dark_gray()),
-                Line::from(format!("❯ {}", "•".repeat(value.chars().count().min(60))).cyan()),
+                Line::from("Used only for this run. Enter to continue, Esc to cancel.".fg(T.muted)),
+                Line::from(format!("❯ {}", "•".repeat(value.chars().count().min(60))).fg(T.accent)),
             ];
             frame.render_widget(Paragraph::new(content).wrap(Wrap { trim: false }), area);
         })?;
@@ -139,13 +145,17 @@ async fn chat_loop<F: Future<Output = Result<Session>>>(
             _ => true,
         })
     });
-    let mut chat = Chat::default();
+    let mut chat = Chat {
+        busy_since: Some(Instant::now()),
+        ..Default::default()
+    };
     // Keep one startup future alive across redraws. Quitting drops it and its child process.
     let mut connecting = std::pin::pin!(start(None));
     let mut action = Action::None;
     let session = loop {
         terminal.draw(|frame| chat.draw_connecting(frame, &action))?;
         tokio::select! {
+            _ = tokio::time::sleep(TICK) => {},
             result = &mut connecting => match result {
                 Err(err) if err.is::<MissingKey>() => {
                     let Some(key) = request_key(terminal, &mut events).await? else {return Ok(())};
@@ -163,6 +173,7 @@ async fn chat_loop<F: Future<Output = Result<Session>>>(
         }
     };
 
+    chat.busy_since = None;
     let mut changes = std::pin::pin!(crate::diff::watch(session.info().cwd.clone()));
     loop {
         match action {
@@ -175,7 +186,7 @@ async fn chat_loop<F: Future<Output = Result<Session>>>(
                     }
                 }
             }
-            Action::Send => match session.start_turn(chat.draft.text.clone()).await {
+            Action::Send => match session.start_turn(chat.draft.expanded()).await {
                 Ok(id) => chat.started(id),
                 Err(error) => chat.error(error),
             },
@@ -189,11 +200,11 @@ async fn chat_loop<F: Future<Output = Result<Session>>>(
             Action::ApplyModel(selection) => {
                 if session.will_summarize(&selection) {
                     terminal.draw(|frame| {
-                        chat.draw(frame, session.info());
+                        chat.draw(frame, session.info(), None);
                         if let Some([_, footer]) = Chat::chat_area(frame) {
                             frame.render_widget(ratatui::widgets::Clear, footer);
                             frame.render_widget(
-                                "● Summarizing older turns before switching…".cyan(),
+                                "● Summarizing older turns before switching…".fg(T.accent),
                                 footer,
                             );
                         }
@@ -223,18 +234,34 @@ async fn chat_loop<F: Future<Output = Result<Session>>>(
             }
             Action::None => {}
         }
-        terminal.draw(|frame| chat.draw(frame, session.info()))?;
-        action = tokio::select! {
-            event = events.next() => chat.handle(event.context("Terminal input closed")??),
-            Some(result) = changes.next() => {
-                chat.diff.update(result);
-                Action::None
-            }
-            event = session.next_event() => {
-                if let Some(update) = session.handle_event(event?, chat.turn_id.as_deref()).await? {
-                    chat.update(update);
+        // Snapshot only if the timer wins. Any input, diff or session event
+        // invalidates the snapshot before the next full draw.
+        let mut snapshot: Option<Buffer> = None;
+        action = loop {
+            let drawn = terminal.draw(|frame| {
+                if snapshot
+                    .as_ref()
+                    .is_some_and(|buf| buf.area != frame.area())
+                {
+                    snapshot = None;
                 }
-                Action::None
+                chat.draw(frame, session.info(), snapshot.as_ref());
+            })?;
+            tokio::select! {
+                event = events.next() => break chat.handle(event.context("Terminal input closed")??),
+                _ = tokio::time::sleep(TICK), if chat.turn_id.is_some() && chat.prompts.is_empty() => {
+                    snapshot.get_or_insert_with(|| drawn.buffer.clone());
+                },
+                Some(result) = changes.next() => {
+                    chat.diff.update(result);
+                    break Action::None;
+                }
+                event = session.next_event() => {
+                    if let Some(update) = session.handle_event(event?, chat.turn_id.as_deref()).await? {
+                        chat.update(update);
+                    }
+                    break Action::None;
+                }
             }
         };
     }
@@ -248,6 +275,16 @@ fn wheel_key(kind: MouseEventKind) -> Option<KeyCode> {
         MouseEventKind::ScrollRight => Some(KeyCode::Right),
         _ => None,
     }
+}
+
+const TICK: Duration = Duration::from_millis(120);
+
+fn spinner(elapsed: Duration) -> &'static str {
+    const FRAMES: [&str; 10] = ["⠋ ", "⠙ ", "⠹ ", "⠸ ", "⠼ ", "⠴ ", "⠦ ", "⠧ ", "⠇ ", "⠏ "];
+    if elapsed < TICK {
+        return "● ";
+    }
+    FRAMES[(elapsed.as_millis() / TICK.as_millis()) as usize % FRAMES.len()]
 }
 
 const STOPPING: &str = "Stopping…";
@@ -264,19 +301,20 @@ enum Role {
 impl Role {
     fn icon(self) -> Span<'static> {
         match self {
-            Self::User => "❯".cyan().bold(),
-            Self::Agent => "●".green(),
-            Self::Status => "●".dark_gray(),
-            Self::Command => "$".cyan().bold(),
-            Self::Error => "!".red().bold(),
+            Self::User => "❯".fg(T.accent).bold(),
+            Self::Agent => "●".fg(T.success),
+            Self::Status => "●".fg(T.muted),
+            Self::Command => "$".fg(T.muted).bold(),
+            Self::Error => "!".fg(T.error).bold(),
         }
     }
 
     fn style(self) -> Style {
         match self {
-            Self::User | Self::Agent | Self::Command => Style::new(),
-            Self::Status => Style::new().dark_gray(),
-            Self::Error => Style::new().red(),
+            Self::User => Style::new().bg(T.surface),
+            Self::Agent => Style::new(),
+            Self::Command | Self::Status => Style::new().fg(T.muted),
+            Self::Error => Style::new().fg(T.error),
         }
     }
 }
@@ -288,10 +326,14 @@ struct Chat {
     picker: Option<ModelPicker>,
     messages: Vec<(Role, String)>,
     draft: Draft,
+    slash: slash::Menu,
     prompts: VecDeque<Prompt>,
     reply: Draft,
     review_scroll: u16,
     turn_id: Option<String>,
+    busy_since: Option<Instant>,
+    read_height: u16,
+    history_width: u16,
     item_id: String,
     partial: String,
     status: String,
@@ -346,14 +388,27 @@ impl Chat {
         let Some([body, footer]) = Self::chat_area(frame) else {
             return;
         };
-        self.draw_input(frame, body, 1);
+        let history = self.draw_input(frame, body, 1);
+        if *queued == Action::None {
+            self.draw_slash(frame, history);
+        }
         let status = match queued {
-            Action::New => "● new chat queued · Esc cancel · connecting…",
-            Action::Send => "● message queued · Esc cancel · connecting…",
-            Action::ChooseModel => "● model picker queued · Esc cancel · connecting…",
-            _ => "○ connecting…",
+            Action::New => "new chat queued · Esc cancel · connecting…",
+            Action::Send => "message queued · Esc cancel · connecting…",
+            Action::ChooseModel => "model picker queued · Esc cancel · connecting…",
+            _ => "connecting…",
         };
-        frame.render_widget(status.cyan(), footer);
+        let elapsed = self.elapsed();
+        let mut line = Line::from(vec![spinner(elapsed).into(), status.into()]);
+        if elapsed.as_secs() > 0 {
+            line.push_span(format!(" {}s", elapsed.as_secs()));
+        }
+        frame.render_widget(line.fg(T.accent), footer);
+    }
+
+    fn elapsed(&self) -> Duration {
+        self.busy_since
+            .map_or(Duration::ZERO, |start| start.elapsed())
     }
 
     fn scroll_text(&mut self, code: KeyCode) {
@@ -392,9 +447,10 @@ impl Chat {
             return self.handle_prompt(event);
         }
         match event {
-            Event::Paste(text) if !self.diff.focused && self.picker.is_none() => self
-                .draft
-                .insert(&text.replace("\r\n", "\n").replace('\r', "\n")),
+            Event::Paste(text) if !self.diff.focused && self.picker.is_none() => {
+                self.slash = Default::default();
+                self.draft.paste(text);
+            }
             Event::Key(key) if key.kind != KeyEventKind::Release => {
                 let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
                 match key.code {
@@ -404,6 +460,16 @@ impl Chat {
                             self.picker = None;
                             return action;
                         }
+                    }
+                    code @ (KeyCode::Tab
+                    | KeyCode::BackTab
+                    | KeyCode::Up
+                    | KeyCode::Down
+                    | KeyCode::Enter
+                    | KeyCode::Esc)
+                        if let Some(action) = self.slash_key(code) =>
+                    {
+                        return action;
                     }
                     KeyCode::Tab | KeyCode::BackTab => self.diff.toggle_focus(),
                     code if self.diff.focused => self.diff.handle(code),
@@ -418,15 +484,12 @@ impl Chat {
                     KeyCode::Enter
                         if self.turn_id.is_none() && !self.draft.text.trim().is_empty() =>
                     {
-                        let command = match self.draft.text.trim() {
-                            "/model" | "/effort" => Action::ChooseModel,
-                            "/new" => Action::New,
-                            _ => return Action::Send,
-                        };
-                        self.draft = Draft::default();
-                        return command;
+                        return self.submit();
                     }
-                    _ => self.draft.edit(key),
+                    _ => {
+                        self.slash = Default::default();
+                        self.draft.edit(key);
+                    }
                 }
             }
             _ => {}
@@ -481,7 +544,9 @@ impl Chat {
     fn started(&mut self, id: String) {
         self.messages
             .push((Role::User, mem::take(&mut self.draft).text));
+        self.slash = Default::default();
         self.turn_id = Some(id);
+        self.busy_since = Some(Instant::now());
         self.scroll = self.bottom;
     }
 
@@ -520,6 +585,7 @@ impl Chat {
             }
             Update::Finished(result) => {
                 self.turn_id = None;
+                self.busy_since = None;
                 self.partial.clear();
                 self.status.clear();
                 self.commands.clear();
@@ -540,8 +606,10 @@ impl Chat {
         self.diff.draw(frame, area);
     }
 
-    fn draw(&mut self, frame: &mut Frame, info: &SessionInfo) {
-        self.diff_area = Rect::default();
+    fn draw(&mut self, frame: &mut Frame, info: &SessionInfo, snapshot: Option<&Buffer>) {
+        if snapshot.is_none() {
+            self.diff_area = Rect::default();
+        }
         let Some([area, footer]) = Self::chat_area(frame) else {
             return;
         };
@@ -549,6 +617,17 @@ impl Chat {
         let side_by_side = show_diff && frame.area().width >= 180;
         let stacked = show_diff && !side_by_side && area.height >= 17 && area.width >= 38;
         let hidden = show_diff && !side_by_side && !stacked && !self.diff.focused;
+        let min_history = if side_by_side { 3 } else { 1 }; // Diff header, body and keys.
+        if let Some(previous) = snapshot {
+            // Preserve the cursor and the new-lines badge while animating only the footer.
+            if !self.diff.focused {
+                self.draw_input(frame, area, min_history);
+            }
+            let cells = usize::from(footer.y - frame.area().y) * usize::from(frame.area().width);
+            frame.buffer_mut().content[..cells].clone_from_slice(&previous.content[..cells]);
+            self.draw_footer(frame, footer, info, hidden);
+            return;
+        }
         let wrap_status = self.draw_footer(frame, footer, info, hidden);
         if let Some(prompt) = self.prompts.front() {
             let [title, details, hint, input] = Layout::vertical([
@@ -558,7 +637,7 @@ impl Chat {
                 Constraint::Length(2),
             ])
             .areas(area);
-            frame.render_widget("Codex request".yellow().bold(), title);
+            frame.render_widget("Codex request".fg(T.warning).bold(), title);
             let body = Paragraph::new(
                 prompt
                     .details
@@ -573,12 +652,12 @@ impl Chat {
                 .review_scroll
                 .min(bottom.saturating_sub(details.height));
             frame.render_widget(body.scroll((self.review_scroll, 0)), details);
-            frame.render_widget(prompt.hint.yellow(), hint);
+            frame.render_widget(prompt.hint.fg(T.warning), hint);
             let (draft, cursor) = self.reply.layout(input.width, input.height);
             if prompt.secret {
                 frame.render_widget("•".repeat(self.reply.text.chars().count()), input);
             } else {
-                frame.render_widget(draft.cyan(), input);
+                frame.render_widget(draft.fg(T.accent), input);
                 frame.set_cursor_position(Position::new(input.x + cursor.x, input.y + cursor.y));
             }
             return;
@@ -589,8 +668,8 @@ impl Chat {
         }
         // Some terminals insert IME preedit text at the cursor, shifting the rest
         // of that row. Keep the diff off input rows.
-        let min_history = if side_by_side { 3 } else { 1 }; // Diff header, body and keys.
-        let history = self.draw_input(frame, area, min_history);
+        let menu_area = self.draw_input(frame, area, min_history);
+        let history = menu_area;
         let history = if side_by_side {
             let [chat, divider, diff] = Layout::horizontal([
                 Constraint::Percentage(34),
@@ -598,7 +677,7 @@ impl Chat {
                 Constraint::Fill(1),
             ])
             .areas(history);
-            frame.render_widget(Block::new().borders(Borders::RIGHT).dark_gray(), divider);
+            frame.render_widget(Block::new().borders(Borders::RIGHT).fg(T.rule), divider);
             self.draw_diff(frame, diff);
             chat
         } else if stacked {
@@ -612,12 +691,29 @@ impl Chat {
             ])
             .areas(history);
             self.draw_diff(frame, diff);
-            frame.render_widget(Block::new().borders(Borders::TOP).dark_gray(), divider);
+            frame.render_widget(Block::new().borders(Borders::TOP).fg(T.rule), divider);
             chat
         } else {
             history
         };
-        self.draw_history(frame, history, wrap_status);
+        let unread = self.draw_history(frame, history, wrap_status);
+        if unread > 0 {
+            let label = if unread == 1 {
+                "↓ 1 new line".to_owned()
+            } else {
+                format!("↓ {unread} new lines")
+            };
+            let label = if label.width() <= area.width as usize {
+                label
+            } else {
+                format!("↓ {unread}")
+            };
+            frame.render_widget(
+                Line::from(label).fg(T.accent).right_aligned(),
+                Rect::new(area.x, menu_area.bottom(), area.width, 1),
+            );
+        }
+        self.draw_slash(frame, menu_area);
         if let Some(picker) = &self.picker {
             picker.draw(frame, area, info);
         }
@@ -632,20 +728,20 @@ impl Chat {
         ])
         .areas(area);
 
-        let border = Style::new().dark_gray();
-        let rules = Block::default()
-            .borders(Borders::TOP | Borders::BOTTOM)
-            .border_style(if self.diff.focused {
-                border.dim()
-            } else {
-                border
-            });
+        let inactive = self.diff.focused || self.picker.is_some();
+        let background = if inactive { T.surface } else { T.input };
+        frame
+            .buffer_mut()
+            .set_style(input, Style::new().bg(background));
         let [marker, editor] = Layout::horizontal([Constraint::Length(2), Constraint::Min(1)])
-            .areas(rules.inner(input));
-        frame.render_widget(rules, input);
-        if self.diff.focused || self.picker.is_some() {
-            frame.render_widget(draft.dark_gray(), editor);
+            .areas(input.inner(Margin::new(0, 1)));
+        if inactive {
+            frame.render_widget(draft.fg(T.muted).dim(), editor);
         } else {
+            // Use the existing outer margin, keeping the IME cursor at column 3.
+            for y in input.top()..input.bottom() {
+                frame.render_widget("▎".fg(T.accent), Rect::new(input.x - 1, y, 1, 1));
+            }
             frame.render_widget(Role::User.icon(), marker);
             frame.render_widget(draft, editor);
             frame.set_cursor_position(Position::new(editor.x + cursor.x, editor.y + cursor.y));
@@ -660,34 +756,44 @@ impl Chat {
         info: &SessionInfo,
         hidden_diff: bool,
     ) -> bool {
-        let mut model = Line::from(plain_text(&info.model));
+        let mut model = Line::from(plain_text(&info.model).bold().fg(Color::Reset));
         let width = area.width as usize;
         let mut wrap_status = false;
         let (icon, status, color) = if !self.prompts.is_empty() {
-            ("● ", "input required", Color::Yellow)
+            ("● ", "input required", T.warning)
         } else if self.turn_id.is_none() {
-            ("○ ", "idle", Color::DarkGray)
+            ("○ ", "idle", T.muted)
         } else if self.status == STOPPING {
-            ("● ", STOPPING, Color::Yellow)
+            ("● ", STOPPING, T.warning)
         } else if !self.commands.is_empty() || self.waiting() {
-            ("● ", "working", Color::Cyan)
+            ("● ", "working", T.accent)
         } else if self.status.is_empty() {
-            ("● ", "streaming", Color::Magenta)
+            ("● ", "streaming", T.streaming)
         } else {
             // A detailed tool status can move into history to protect the shortcuts.
             let budget = width.saturating_sub("● working ".width());
             let actions = self.footer_actions(budget, hidden_diff);
             if plain_text(&self.status).width() + 3 + model.width().max(actions.width()) <= width {
-                ("● ", self.status.as_str(), Color::Cyan)
+                ("● ", self.status.as_str(), T.accent)
             } else {
                 wrap_status = true;
-                ("● ", "working", Color::Cyan)
+                ("● ", "working", T.accent)
             }
         };
+        let elapsed = self.elapsed();
+        let running = self.turn_id.is_some() && self.prompts.is_empty();
+        let icon = if running { spinner(elapsed) } else { icon };
         let mut left = Line::from(vec![icon.fg(color), plain_text(status).fg(color)]);
+        if running && elapsed.as_secs() > 0 {
+            let timer = format!(" {}s", elapsed.as_secs());
+            let actions = self.footer_actions(width.saturating_sub(left.width() + 1), hidden_diff);
+            if left.width() + timer.width() + actions.width() < width {
+                left.push_span(timer.fg(T.muted));
+            }
+        }
         let cwd = display_path(&info.cwd, std::env::home_dir().as_deref());
         let cwd = cwd.to_string_lossy();
-        let path = Line::from(plain_text(&cwd)).dark_gray();
+        let path = Line::from(plain_text(&cwd)).fg(T.muted);
         // Reserve actions before allocating space to the path and provider.
         let budget = width.saturating_sub(left.width() + 1);
         let actions = self.footer_actions(budget, hidden_diff);
@@ -757,11 +863,11 @@ impl Chat {
             Constraint::Fill(1),
         ])
         .areas(area);
-        frame.render_widget(left.dark_gray(), state);
+        frame.render_widget(left.fg(T.muted), state);
         if path_width > 0 {
             draw_path(frame, directory, path);
         }
-        frame.render_widget(right.right_aligned().dark_gray(), name);
+        frame.render_widget(right.right_aligned().fg(T.muted), name);
         wrap_status
     }
 
@@ -793,7 +899,7 @@ impl Chat {
         actions
     }
 
-    fn draw_history(&mut self, frame: &mut Frame, area: Rect, wrap_status: bool) {
+    fn draw_history(&mut self, frame: &mut Frame, area: Rect, wrap_status: bool) -> u16 {
         let [gutter, body] =
             Layout::horizontal([Constraint::Length(2), Constraint::Min(1)]).areas(area);
         let active = if wrap_status {
@@ -807,6 +913,7 @@ impl Chat {
         // Keep icons in their own column so wrapped text stays aligned.
         let mut height = 0u16;
         let mut paragraphs = Vec::new();
+        let mut last_command = false;
         let commands = self
             .commands
             .iter()
@@ -825,37 +932,69 @@ impl Chat {
                     .map(|line| Line::from(plain_text(line)))
                     .collect()
             };
-            let paragraph = Paragraph::new(lines)
-                .style(role.style())
-                .wrap(Wrap { trim: false });
-            let count = paragraph.line_count(body.width).min(u16::MAX as usize) as u16;
-            paragraphs.push((height, count, role, paragraph));
-            height = height.saturating_add(count).saturating_add(1);
+            let command = matches!(role, Role::Command);
+            if height > 0 && !(command && last_command) {
+                height = height.saturating_add(1);
+            }
+            last_command = command;
+
+            // Paragraph fills the entire wrapped rectangle with its own style.
+            // Group consecutive code rows so the tint extends to the right edge.
+            let mut rows = lines.into_iter().peekable();
+            let mut first = true;
+            while let Some(line) = rows.next() {
+                let bg = line.style.bg;
+                let mut group = vec![line];
+                while let Some(next) = rows.next_if(|l| l.style.bg == bg) {
+                    group.push(next);
+                }
+                let style = bg.map_or(role.style(), |color| role.style().bg(color));
+                let paragraph = Paragraph::new(group)
+                    .style(style)
+                    .wrap(Wrap { trim: false });
+                let count = paragraph.line_count(body.width).min(u16::MAX as usize) as u16;
+                paragraphs.push((height, count, first.then(|| role.icon()), style, paragraph));
+                first = false;
+                height = height.saturating_add(count);
+            }
         }
-        // The last message doesn't need a spacer above the input border.
-        let bottom = height.saturating_sub(1).saturating_sub(area.height);
+        let bottom = height.saturating_sub(area.height);
         if self.scroll == self.bottom || self.scroll > bottom {
             self.scroll = bottom;
         }
         self.bottom = bottom;
         self.page = area.height.saturating_sub(1).max(1);
 
-        for (start, count, role, paragraph) in paragraphs {
+        if self.scroll == bottom || self.history_width != body.width {
+            self.read_height = height;
+        }
+        self.history_width = body.width;
+        self.read_height = self
+            .read_height
+            .min(height)
+            .max(self.scroll.saturating_add(area.height));
+        for (start, count, icon, style, paragraph) in paragraphs {
             let skip = self.scroll.saturating_sub(start);
             let row = start.saturating_sub(self.scroll);
             if skip >= count || row >= body.height {
                 continue;
             }
             let y = body.y + row;
-            if skip == 0 {
-                frame.render_widget(role.icon(), Rect::new(gutter.x, y, gutter.width, 1));
-            }
             let visible = (count - skip).min(body.height - row);
+            frame
+                .buffer_mut()
+                .set_style(Rect::new(gutter.x, y, gutter.width, visible), style);
+            if skip == 0
+                && let Some(icon) = icon
+            {
+                frame.render_widget(icon, Rect::new(gutter.x, y, gutter.width, 1));
+            }
             frame.render_widget(
                 paragraph.scroll((skip, 0)),
                 Rect::new(body.x, y, body.width, visible),
             );
         }
+        height.saturating_sub(self.read_height)
     }
 }
 
@@ -887,96 +1026,6 @@ fn plain_text(line: &str) -> Span<'_> {
     }
 }
 
-#[derive(Default)]
-struct Draft {
-    text: String,
-    cursor: usize,
-}
-
-impl Draft {
-    fn edit(&mut self, key: crossterm::event::KeyEvent) {
-        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        match key.code {
-            KeyCode::Char('j') if ctrl => self.insert("\n"),
-            KeyCode::Char('u') if ctrl => *self = Draft::default(),
-            KeyCode::Char(c) if !ctrl && !key.modifiers.contains(KeyModifiers::ALT) => {
-                self.insert(c.encode_utf8(&mut [0; 4]));
-            }
-            KeyCode::Left => self.cursor = self.previous(),
-            KeyCode::Right => self.cursor = self.next(),
-            KeyCode::Home => self.cursor = 0,
-            KeyCode::End => self.cursor = self.text.len(),
-            KeyCode::Backspace => {
-                let start = self.previous();
-                self.text.drain(start..self.cursor);
-                self.cursor = start;
-            }
-            KeyCode::Delete => {
-                self.text.drain(self.cursor..self.next());
-            }
-            _ => {}
-        }
-    }
-
-    fn insert(&mut self, text: &str) {
-        self.text.insert_str(self.cursor, text);
-        self.cursor += text.len();
-    }
-
-    fn previous(&self) -> usize {
-        self.text[..self.cursor]
-            .grapheme_indices(true)
-            .next_back()
-            .map_or(0, |(i, _)| i)
-    }
-
-    fn next(&self) -> usize {
-        self.cursor
-            + self.text[self.cursor..]
-                .graphemes(true)
-                .next()
-                .map_or(0, str::len)
-    }
-
-    fn layout(&self, max_width: u16, max_height: u16) -> (Text<'_>, Position) {
-        // Wrap at grapheme boundaries so the cursor tracks wide characters and pasted lines.
-        let mut rows = Vec::new();
-        let mut start = 0;
-        let mut column = 0;
-        let mut cursor = (0, 0);
-        for (i, g) in self
-            .text
-            .grapheme_indices(true)
-            .chain([(self.text.len(), " ")])
-        {
-            let width = Span::raw(g).width() as u16;
-            if column + width > max_width {
-                rows.push(Line::from(plain_text(&self.text[start..i])));
-                start = i;
-                column = 0;
-            }
-            if i <= self.cursor {
-                cursor = (column, rows.len());
-            }
-            if g == "\n" {
-                rows.push(Line::from(plain_text(&self.text[start..i])));
-                start = i + 1;
-                column = 0;
-            } else {
-                column += width;
-            }
-        }
-        rows.push(Line::from(plain_text(&self.text[start..])));
-        let offset = (cursor.1 + 1).saturating_sub(max_height as usize);
-        let mut visible = rows.split_off(offset);
-        visible.truncate(max_height as usize);
-        (
-            Text::from(visible),
-            Position::new(cursor.0, (cursor.1 - offset) as u16),
-        )
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
@@ -997,6 +1046,177 @@ mod tests {
 
     fn key(code: KeyCode) -> Event {
         Event::Key(KeyEvent::new(code, KeyModifiers::NONE))
+    }
+
+    #[test]
+    fn slash_menu_filters_completes_and_dismisses_without_switching_panes() {
+        let mut chat = Chat::default();
+        chat.handle(key(KeyCode::Char('/')));
+        let menu = render(&mut chat, 80, 12).join("\n");
+        assert!(menu.contains("❯ /model") && menu.contains("/effort") && menu.contains("/new"));
+        chat.handle(key(KeyCode::Up));
+        assert!(render(&mut chat, 16, 7).join("\n").contains("❯ /new"));
+        chat.handle(key(KeyCode::Down));
+        chat.handle(key(KeyCode::Down));
+        chat.handle(key(KeyCode::Tab));
+        assert!(!chat.diff.focused);
+        assert_eq!(chat.draft.text, "/effort");
+        assert_eq!(chat.handle(key(KeyCode::Enter)), Action::ChooseModel);
+        chat.handle(Event::Paste("/n".into()));
+        let filtered = render(&mut chat, 40, 10).join("\n");
+        assert!(!filtered.contains("/model") && filtered.contains("❯ /new"));
+        assert_eq!(chat.handle(key(KeyCode::Esc)), Action::None);
+        assert_eq!(chat.draft.text, "/n");
+        assert!(!render(&mut chat, 40, 10).join("\n").contains("❯ /new"));
+        assert_eq!(chat.handle(key(KeyCode::Enter)), Action::Send);
+        chat.handle(key(KeyCode::Backspace));
+        chat.handle(key(KeyCode::Up));
+        assert_eq!(chat.handle(key(KeyCode::Enter)), Action::New);
+        chat.started("busy".into());
+        chat.handle(key(KeyCode::Char('/')));
+        assert!(!render(&mut chat, 80, 12).join("\n").contains("❯ /model"));
+        assert_eq!(chat.handle(key(KeyCode::Esc)), Action::Cancel);
+    }
+
+    #[test]
+    fn folded_pastes_remain_distinct_and_move_and_delete_atomically() {
+        let mut chat = Chat::default();
+        let a = "一\n".repeat(128);
+        let b = "二\n".repeat(128);
+        let literal = "🙂[Pasted 128 lines]";
+        chat.draft.insert(literal);
+        chat.handle(Event::Paste(b.clone()));
+        chat.handle(key(KeyCode::Left));
+        chat.handle(Event::Paste(a.replace('\n', "\r\n")));
+        assert_eq!(
+            chat.draft.text,
+            format!("{literal}[Pasted 128 lines][Pasted 128 lines]")
+        );
+        assert_eq!(chat.draft.expanded(), format!("{literal}{a}{b}"));
+        chat.handle(key(KeyCode::Right));
+        chat.handle(key(KeyCode::Backspace));
+        assert_eq!(chat.draft.expanded(), format!("{literal}{a}"));
+        chat.handle(key(KeyCode::Home));
+        chat.handle(key(KeyCode::Delete));
+        chat.handle(key(KeyCode::Char('好')));
+        chat.handle(key(KeyCode::End));
+        chat.handle(key(KeyCode::Left));
+        chat.handle(key(KeyCode::Delete));
+        assert_eq!(chat.draft.expanded(), "好[Pasted 128 lines]");
+        chat.handle(Event::Paste("文".repeat(2000)));
+        assert!(chat.draft.text.ends_with("[Pasted 2000 chars]"));
+        chat.handle(Event::Key(KeyEvent::new(
+            KeyCode::Char('u'),
+            KeyModifiers::CONTROL,
+        )));
+        assert_eq!(chat.draft.expanded(), "");
+    }
+
+    #[test]
+    fn queued_paste_preserves_payload_and_stays_compact_in_history() {
+        let mut chat = Chat::default();
+        chat.handle(Event::Paste("x\r\ny\r".into()));
+        assert_eq!(chat.draft.text, "x\ny\n");
+        let text = "unabridged\n".repeat(128);
+        chat.connecting_input(Event::Paste(text.clone()), Action::None);
+        let queued = chat.connecting_input(key(KeyCode::Enter), Action::None);
+        assert_eq!(queued, Action::Send);
+        assert_eq!(
+            chat.connecting_input(key(KeyCode::Backspace), queued),
+            Action::Send
+        );
+        assert_eq!(chat.draft.expanded(), format!("x\ny\n{text}"));
+        chat.started("t".into());
+        let screen = render(&mut chat, 80, 12).join("\n");
+        assert!(screen.contains("[Pasted 128 lines]") && !screen.contains("unabridged"));
+        assert_eq!(chat.draft.expanded(), "");
+    }
+
+    #[test]
+    fn soft_surfaces_fill_wrapped_rows_and_keep_the_editor_cursor() {
+        let mut chat = Chat::default();
+        chat.messages.push((Role::User, "question".into()));
+        chat.messages
+            .push((Role::Agent, "answer\n```rs\nlet a = 1;\n```\nend".into()));
+        chat.draft.insert("中文");
+        let mut terminal = Terminal::new(TestBackend::new(60, 14)).unwrap();
+        terminal
+            .draw(|f| chat.draw(f, &session_info(), None))
+            .unwrap();
+        let b = terminal.backend().buffer();
+        for (row, color) in [
+            (0, T.surface),
+            (2, Color::Reset),
+            (3, T.code),
+            (4, Color::Reset),
+            (10, T.input),
+            (12, T.input),
+        ] {
+            assert_eq!(b[(58, row)].bg, color);
+        }
+        assert_eq!(b[(0, 11)].symbol(), "▎");
+        assert_eq!(b[(3, 11)].symbol(), "中");
+        assert_eq!(
+            terminal.get_cursor_position().unwrap(),
+            Position::new(7, 11)
+        );
+    }
+
+    #[test]
+    fn timer_redraw_keeps_the_body_and_cursor_in_place() {
+        let mut chat = chat_with_diff();
+        chat.draft.insert("question");
+        chat.started("turn".into());
+        chat.draft.insert("draft\n中文");
+        let mut terminal = Terminal::new(TestBackend::new(120, 24)).unwrap();
+        let snapshot = terminal
+            .draw(|f| chat.draw(f, &session_info(), None))
+            .unwrap()
+            .buffer
+            .clone();
+        let cursor = terminal.get_cursor_position().unwrap();
+        let diff = chat.diff_area;
+        chat.busy_since = Some(Instant::now() - Duration::from_secs(12));
+        terminal
+            .draw(|f| chat.draw(f, &session_info(), Some(&snapshot)))
+            .unwrap();
+        let after = terminal.backend().buffer();
+        assert_eq!(&snapshot.content[..120 * 23], &after.content[..120 * 23]);
+        let footer: String = after.content[120 * 23..]
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(footer.contains("working 12s"));
+        assert_eq!(chat.diff_area, diff);
+        assert_eq!(terminal.get_cursor_position().unwrap(), cursor);
+    }
+
+    #[test]
+    fn elapsed_time_and_new_line_count_follow_turn_and_scroll_state() {
+        let mut chat = Chat::default();
+        chat.draft.insert("go");
+        chat.started("t".into());
+        chat.busy_since = Some(Instant::now() - Duration::from_secs(8));
+        assert!(render(&mut chat, 80, 12)[11].contains("working 8s"));
+        assert!(render(&mut chat, 23, 12)[11].contains("Esc cancel"));
+        chat.update(Update::Delta {
+            item_id: "i".into(),
+            text: "line\n".repeat(20),
+        });
+        render(&mut chat, 80, 12);
+        chat.handle(key(KeyCode::PageUp));
+        assert!(!render(&mut chat, 80, 12)[8].contains('↓'));
+        chat.update(Update::Delta {
+            item_id: "i".into(),
+            text: "extra\n".repeat(3),
+        });
+        assert!(render(&mut chat, 80, 12)[8].contains("↓ 3 new lines"));
+        chat.handle(key(KeyCode::PageDown));
+        chat.handle(key(KeyCode::PageDown));
+        assert!(!render(&mut chat, 80, 12)[8].contains('↓'));
+        chat.update(Update::Finished(Ok("done".into())));
+        assert!(chat.busy_since.is_none());
+        assert!(render(&mut chat, 80, 12)[11].contains("○ idle"));
     }
 
     #[test]
@@ -1194,7 +1414,7 @@ mod tests {
         let screen = render(&mut chat, 60, 14);
         assert!(screen.join("\n").contains("echo 1"));
         assert!(screen[13].contains("input required"));
-        assert_status_color(&mut chat, Color::Yellow);
+        assert_status_color(&mut chat, T.warning);
         assert!(screen[13].contains("gpt-5.5"));
         assert!(screen[13].contains("Esc decline"));
         chat.handle(key(KeyCode::Char('y')));
@@ -1243,36 +1463,42 @@ mod tests {
     #[test]
     fn footer_colors_follow_the_turn() {
         let mut chat = Chat::default();
-        assert_status_color(&mut chat, Color::DarkGray);
+        assert_status_color(&mut chat, T.muted);
         chat.started("turn1".into());
-        assert_status_color(&mut chat, Color::Cyan);
+        assert_status_color(&mut chat, T.accent);
         assert!(
             render(&mut chat, 80, 12)[11]
                 .trim_start()
                 .starts_with("● working · ")
         );
         chat.update(Update::Status("Editing files…".into()));
-        assert_status_color(&mut chat, Color::Cyan);
+        assert_status_color(&mut chat, T.accent);
         chat.update(Update::Delta {
             item_id: "item".into(),
             text: "answer".into(),
         });
-        assert_status_color(&mut chat, Color::Magenta);
+        assert_status_color(&mut chat, T.streaming);
         chat.update(Update::Status(STOPPING.into()));
-        assert_status_color(&mut chat, Color::Yellow);
+        assert_status_color(&mut chat, T.warning);
         chat.update(Update::Finished(Ok("done".into())));
-        assert_status_color(&mut chat, Color::DarkGray);
+        assert_status_color(&mut chat, T.muted);
     }
 
     fn assert_status_color(chat: &mut Chat, color: Color) {
         let mut terminal = Terminal::new(TestBackend::new(80, 12)).unwrap();
         terminal
-            .draw(|frame| chat.draw(frame, &session_info()))
+            .draw(|frame| chat.draw(frame, &session_info(), None))
             .unwrap();
         let buffer = terminal.backend().buffer();
         assert_eq!(buffer[(1, 11)].fg, color);
         assert_eq!(buffer[(3, 11)].fg, color);
-        assert_eq!(buffer[(78, 11)].fg, Color::DarkGray);
+        let model = (1..79)
+            .find(|&x| buffer[(x, 11)].symbol() == "g" && buffer[(x + 1, 11)].symbol() == "p")
+            .unwrap();
+        assert!(buffer[(model, 11)].modifier.contains(Modifier::BOLD));
+        if model + 6 < 78 {
+            assert_eq!(buffer[(78, 11)].fg, T.muted);
+        }
     }
 
     #[test]
@@ -1280,7 +1506,7 @@ mod tests {
         let mut chat = Chat::default();
         let screen = render(&mut chat, 80, 12);
         assert!(!screen.join("\n").contains("TurtleShell"));
-        assert!(screen[10].contains("──"));
+        assert_eq!(screen[10].trim(), "▎");
         assert!(
             screen[11]
                 .trim_start()
@@ -1299,7 +1525,7 @@ mod tests {
         let screen = render(&mut chat, 80, 12);
         assert!(screen[0].contains("❯ test"));
         assert_eq!(screen[2].trim(), "$ cargo test --locked");
-        assert_eq!(screen[8].trim(), "─".repeat(78));
+        assert_eq!(screen[8].trim(), "▎");
         assert!(
             screen[11]
                 .trim_start()
@@ -1366,10 +1592,10 @@ mod tests {
         chat.started("turn1".into());
         assert!(chat.waiting());
         terminal
-            .draw(|frame| chat.draw(frame, &session_info()))
+            .draw(|frame| chat.draw(frame, &session_info(), None))
             .unwrap();
         let buffer = terminal.backend().buffer();
-        assert_eq!(buffer[(1, 13)].fg, Color::Cyan);
+        assert_eq!(buffer[(1, 13)].fg, T.accent);
         assert_eq!(buffer[(3, 13)].symbol(), "w");
 
         let answer = "Start by reading the main function in src/main.rs.";
@@ -1380,16 +1606,16 @@ mod tests {
         assert!(!chat.waiting());
         chat.draft.insert("Next\nquestion");
         terminal
-            .draw(|frame| chat.draw(frame, &session_info()))
+            .draw(|frame| chat.draw(frame, &session_info(), None))
             .unwrap();
         let buffer = terminal.backend().buffer();
         assert_eq!(buffer[(1, 0)].symbol(), "❯");
-        assert_eq!(buffer[(1, 0)].fg, Color::Cyan);
+        assert_eq!(buffer[(1, 0)].fg, T.accent);
         assert!(buffer[(1, 0)].modifier.contains(Modifier::BOLD));
         assert_eq!(buffer[(3, 0)].fg, Color::Reset);
         assert!(!buffer[(3, 0)].modifier.contains(Modifier::BOLD));
         assert_eq!(buffer[(1, 2)].symbol(), "●");
-        assert_eq!(buffer[(1, 2)].fg, Color::Green);
+        assert_eq!(buffer[(1, 2)].fg, T.success);
         assert_eq!(buffer[(3, 2)].fg, Color::Reset);
         assert_eq!(buffer[(1, 3)].symbol(), " ");
         assert_ne!(buffer[(3, 3)].symbol(), " ");
@@ -1397,7 +1623,7 @@ mod tests {
         assert_eq!(buffer[(3, 11)].symbol(), "q");
         chat.update(Update::Finished(Ok(answer.into())));
         terminal
-            .draw(|frame| chat.draw(frame, &session_info()))
+            .draw(|frame| chat.draw(frame, &session_info(), None))
             .unwrap();
         assert_eq!(terminal.backend().buffer()[(1, 2)].symbol(), "●");
     }
@@ -1463,7 +1689,7 @@ mod tests {
             text: "word ".repeat(120),
         });
         terminal
-            .draw(|frame| chat.draw(frame, &session_info()))
+            .draw(|frame| chat.draw(frame, &session_info(), None))
             .unwrap();
         assert!(chat.bottom > 0);
         assert_eq!(chat.scroll, chat.bottom);
@@ -1472,7 +1698,7 @@ mod tests {
         assert!(offset < chat.bottom);
         chat.update(Update::Finished(Ok("word ".repeat(140))));
         terminal
-            .draw(|frame| chat.draw(frame, &session_info()))
+            .draw(|frame| chat.draw(frame, &session_info(), None))
             .unwrap();
         assert_eq!(chat.scroll, offset);
         chat.handle(key(KeyCode::PageDown));
@@ -1563,12 +1789,14 @@ mod tests {
             if finished {
                 chat.update(Update::Finished(Ok(text.into())));
             }
-            terminal.draw(|f| chat.draw(f, &session_info())).unwrap();
+            terminal
+                .draw(|f| chat.draw(f, &session_info(), None))
+                .unwrap();
             let b = terminal.backend().buffer();
             assert_eq!(b[(3, 0)].symbol(), "#");
             assert_eq!(b[(3, 2)].symbol(), "T");
             assert!(b[(3, 2)].modifier.contains(Modifier::BOLD));
-            assert_eq!(b[(8, 2)].fg, Color::Cyan);
+            assert_eq!(b[(8, 2)].fg, T.accent);
         }
     }
 
@@ -1577,19 +1805,23 @@ mod tests {
         let mut chat = chat_with_diff();
         chat.draft.insert("draft");
         let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
-        terminal.draw(|f| chat.draw(f, &session_info())).unwrap();
+        terminal
+            .draw(|f| chat.draw(f, &session_info(), None))
+            .unwrap();
         assert_eq!(chat.diff_area.height, 2);
         assert_eq!(chat.page + 1, 17);
         let b = terminal.backend().buffer();
-        assert_eq!(b[(1, 21)].fg, Color::Cyan);
+        assert_eq!(b[(1, 21)].fg, T.accent);
         assert_eq!(b[(3, 21)].fg, Color::Reset);
         chat.handle(key(KeyCode::Tab));
-        terminal.draw(|f| chat.draw(f, &session_info())).unwrap();
+        terminal
+            .draw(|f| chat.draw(f, &session_info(), None))
+            .unwrap();
         let b = terminal.backend().buffer();
-        assert_eq!(b[(1, 1)].fg, Color::Cyan);
+        assert_eq!(b[(1, 1)].fg, T.accent);
         assert_eq!(b[(1, 21)].symbol(), " ");
-        assert_eq!(b[(3, 21)].fg, Color::DarkGray);
-        assert!(b[(1, 20)].modifier.contains(Modifier::DIM));
+        assert_eq!(b[(3, 21)].fg, T.muted);
+        assert!(b[(3, 21)].modifier.contains(Modifier::DIM));
         assert_eq!(chat.draft.text, "draft");
     }
 
@@ -1611,7 +1843,8 @@ mod tests {
         assert_eq!(chat.diff_area, Rect::new(1, 0, 118, 3));
         assert!(focused[2].contains("Enter view"));
         assert_eq!(focused[27].trim(), "first");
-        assert_eq!(focused[28..31], before[28..31]);
+        assert_eq!(focused[28].trim(), "second");
+        assert_eq!(focused[29].trim(), "third");
         chat.handle(key(KeyCode::Right));
         let expanded = render(&mut chat, 120, 32);
         assert_eq!(chat.diff_area.height, 20);
@@ -1660,7 +1893,9 @@ mod tests {
             if let Some(c) = input {
                 assert_eq!(chat.handle(key(KeyCode::Char(c))), Action::None);
             }
-            terminal.draw(|f| chat.draw(f, &session_info())).unwrap();
+            terminal
+                .draw(|f| chat.draw(f, &session_info(), None))
+                .unwrap();
             terminal.backend_mut().assert_cursor_position((x, 15));
             let buffer = terminal.backend().buffer();
             assert!((x..120).all(|col| buffer[(col, 15)].symbol() == " "));
@@ -1677,7 +1912,9 @@ mod tests {
         chat.handle(key(KeyCode::Char('文')));
         for height in [7, 8, 18] {
             let mut terminal = Terminal::new(TestBackend::new(99, height)).unwrap();
-            terminal.draw(|f| chat.draw(f, &session_info())).unwrap();
+            terminal
+                .draw(|f| chat.draw(f, &session_info(), None))
+                .unwrap();
             let y = height - 3;
             terminal.backend_mut().assert_cursor_position((5, y));
             let buffer = terminal.backend().buffer();
@@ -1722,7 +1959,7 @@ mod tests {
     fn render(chat: &mut Chat, w: u16, h: u16) -> Vec<String> {
         let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
         terminal
-            .draw(|frame| chat.draw(frame, &session_info()))
+            .draw(|frame| chat.draw(frame, &session_info(), None))
             .unwrap();
         terminal
             .backend()

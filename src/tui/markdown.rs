@@ -3,26 +3,30 @@
 use ratatui::{style::Stylize, text::Line};
 
 use super::plain_text;
+use super::theme::THEME as T;
 
 pub(super) fn lines(text: &str) -> Vec<Line<'_>> {
-    let mut fence: Option<&str> = None;
+    let mut fence: Option<(&str, &str)> = None;
     let mut lines = Vec::new();
     for line in text.lines() {
         let trimmed = line.trim_start_matches(' ');
         let marker = trimmed.as_bytes().first().copied();
         let run = trimmed.bytes().take_while(|&c| Some(c) == marker).count();
         let block = line.len() - trimmed.len() <= 3;
-        if let Some(open) = fence {
+        if let Some((open, language)) = fence {
             if block && trimmed.starts_with(open) && trimmed[run..].trim().is_empty() {
                 fence = None;
             } else {
-                lines.push(Line::from(vec!["│ ".dark_gray(), plain_text(line)]));
+                lines.push(code(line, language));
             }
         } else if block
             && run >= 3
             && (marker == Some(b'~') || marker == Some(b'`') && !trimmed[run..].contains('`'))
         {
-            fence = Some(&trimmed[..run]);
+            fence = Some((
+                &trimmed[..run],
+                trimmed[run..].split_whitespace().next().unwrap_or_default(),
+            ));
         } else if block && marker == Some(b'#') && run <= 6 && trimmed[run..].starts_with(' ') {
             lines.push(inline(trimmed[run..].trim_start()).bold());
         } else {
@@ -30,6 +34,95 @@ pub(super) fn lines(text: &str) -> Vec<Line<'_>> {
         }
     }
     lines
+}
+
+// Keep streams line-local. Unknown languages and unfinished tokens remain literal.
+fn code<'a>(mut rest: &'a str, language: &str) -> Line<'a> {
+    let mut line = Line::from("│ ".fg(T.rule)).bg(T.code);
+    let comment = match language {
+        "rs" | "rust" | "go" | "js" | "javascript" | "ts" | "typescript" | "tsx" | "jsx" | "c"
+        | "cpp" | "java" | "swift" => "//",
+        "sh" | "bash" | "zsh" | "python" | "py" | "toml" | "yaml" | "yml" => "#",
+        "json" => "",
+        _ => {
+            line.push_span(plain_text(rest));
+            return line;
+        }
+    };
+    while let Some(first) = rest.chars().next() {
+        if !comment.is_empty() && rest.starts_with(comment) {
+            line.push_span(plain_text(rest).fg(T.muted));
+            break;
+        }
+        let identifier = |c: char| c.is_alphanumeric() || c == '_';
+        let (len, color) = if matches!(first, '"' | '\'' | '`') {
+            let mut chars = rest.char_indices().skip(1);
+            let mut end = rest.len();
+            while let Some((i, c)) = chars.next() {
+                if c == '\\' {
+                    chars.next();
+                } else if c == first {
+                    end = i + 1;
+                    break;
+                }
+            }
+            (end, Some(T.success))
+        } else if identifier(first) {
+            let end = rest.find(|c| !identifier(c)).unwrap_or(rest.len());
+            let color = match &rest[..end] {
+                "as" | "async" | "await" | "break" | "case" | "class" | "const" | "continue"
+                | "def" | "else" | "enum" | "export" | "fn" | "for" | "from" | "func"
+                | "function" | "if" | "impl" | "import" | "in" | "let" | "match" | "mut"
+                | "pub" | "return" | "struct" | "trait" | "type" | "use" | "var" | "while" => {
+                    Some(T.accent)
+                }
+                "true" | "false" | "null" | "None" | "True" | "False" => Some(T.warning),
+                _ if first.is_ascii_digit() => Some(T.warning),
+                _ => None,
+            };
+            (end, color)
+        } else {
+            (
+                rest.find(|c| identifier(c) || matches!(c, '"' | '\'' | '`' | '/' | '#'))
+                    .unwrap_or(rest.len())
+                    .max(first.len_utf8()),
+                None,
+            )
+        };
+        let span = plain_text(&rest[..len]);
+        line.push_span(if let Some(fg) = color {
+            span.fg(fg)
+        } else {
+            span
+        });
+        rest = &rest[len..];
+    }
+    line
+}
+
+fn prose<'a>(line: &mut Line<'a>, text: &'a str) {
+    let mut start = 0;
+    let mut offset = 0;
+    for token in text.split_inclusive(char::is_whitespace) {
+        let path = token.trim_end_matches(|c: char| c.is_whitespace() || ",.;:，。".contains(c));
+        if path.contains('/')
+            && !path.contains("://")
+            && path
+                .rsplit('/')
+                .next()
+                .is_some_and(|name| name.contains('.'))
+        {
+            if offset > start {
+                line.push_span(plain_text(&text[start..offset]));
+            }
+            line.push_span(plain_text(path).fg(T.accent));
+            start = offset + path.len();
+        }
+        offset += token.len();
+    }
+    if start < text.len() {
+        line.push_span(plain_text(&text[start..]));
+    }
 }
 
 // Pair delimiters on the same line. Leave unmatched delimiters visible while
@@ -54,12 +147,12 @@ fn inline(mut rest: &str) -> Line<'_> {
             continue;
         };
         if start > 0 {
-            line.push_span(plain_text(&rest[..start]));
+            prose(&mut line, &rest[..start]);
         }
         if content.is_empty() {
             line.push_span(plain_text(&tail[..2 * marker.len()]));
         } else if marker.starts_with('`') {
-            line.push_span(plain_text(content).cyan());
+            line.push_span(plain_text(content).fg(T.accent));
         } else if content.contains('`') {
             // The paired strong delimiters ensure content has no further "**".
             line.spans
@@ -70,7 +163,7 @@ fn inline(mut rest: &str) -> Line<'_> {
         rest = next;
     }
     if !rest.is_empty() {
-        line.push_span(plain_text(rest));
+        prose(&mut line, rest);
     }
     line
 }
@@ -78,7 +171,18 @@ fn inline(mut rest: &str) -> Line<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ratatui::style::{Color, Modifier};
+    use ratatui::style::Modifier;
+
+    #[test]
+    fn fenced_code_and_file_paths_keep_their_literal_content() {
+        let rows = lines("See src/tui.rs.\n```rust\nlet s = \"你好\"; // note\n```");
+        assert_eq!(rows[0].to_string(), "See src/tui.rs.");
+        assert_eq!(rows[0].spans[1].style.fg, Some(T.accent));
+        assert_eq!(rows[1].to_string(), "│ let s = \"你好\"; // note");
+        assert_eq!(rows[1].style.bg, Some(T.code));
+        assert_eq!(rows[1].spans[1].style.fg, Some(T.accent));
+        assert_eq!(rows[1].spans.last().unwrap().style.fg, Some(T.muted));
+    }
 
     #[test]
     fn formats_headings_emphasis_and_code_without_losing_spaces() {
@@ -88,7 +192,7 @@ mod tests {
         assert!(rows[0].style.add_modifier.contains(Modifier::BOLD));
         assert_eq!(rows[2].to_string(), "已更新 src/a.rs");
         assert!(rows[2].spans[0].style.add_modifier.contains(Modifier::BOLD));
-        assert_eq!(rows[2].spans[2].style.fg, Some(Color::Cyan));
+        assert_eq!(rows[2].spans[2].style.fg, Some(T.accent));
         assert_eq!(rows[3].to_string(), "│     **x**");
         assert_eq!(rows[4].to_string(), "│ ");
         assert_eq!(rows[5].to_string(), "完成");
@@ -101,7 +205,7 @@ mod tests {
         assert_eq!(rows[1].to_string(), "src/main.rs");
         let code = &rows[1].spans[0];
         assert!(code.style.add_modifier.contains(Modifier::BOLD));
-        assert_eq!(code.style.fg, Some(Color::Cyan));
+        assert_eq!(code.style.fg, Some(T.accent));
     }
 
     #[test]

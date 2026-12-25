@@ -23,11 +23,19 @@ tsh
 
 You can type while the footer shows `connecting…`. Press Enter to queue your message for delivery when Codex is ready. Esc cancels the queued message and returns to editing. Ctrl+C exits immediately during startup.
 
-Your messages start with a cyan `❯`. The agent’s replies stream beside a green `●`. Chat highlights Markdown headings, bold text and inline code in replies. Fenced code blocks have a vertical line along the left edge. You can draft a follow-up while the agent works and send it once the turn ends. The agent keeps the conversation in memory until you start a new chat or exit.
+Your messages start with `❯` on a lightly shaded row. The agent’s replies stream beside a green `●`. Chat highlights Markdown headings, bold text, file paths and inline code in replies. Fenced code blocks have their own background and basic syntax highlighting for common language tags. You can draft a follow-up while the agent works and send it once the turn ends. The agent keeps the conversation in memory until you start a new chat or exit.
+
+Type **`/`** at the start of an empty draft while idle to see local commands. Keep typing to filter, use **↑ / ↓** to select, **Tab** to complete or **Enter** to run the highlighted command. **Esc** closes the list and keeps your draft. Unmatched paths such as `/tmp/log.txt` remain ordinary messages.
+
+In terminals with bracketed paste, chat folds a paste of at least 10 lines into a label such as `[Pasted 128 lines]`. Shorter pastes of at least 2,000 characters use a character count. The arrow keys move across each label in one step. Backspace or Delete removes it as a unit. Sending includes the full text with line endings normalized to LF. The chat history keeps the compact label.
 
 Type **`/new`** on its own while idle to start a fresh chat. This clears the conversation and its summary once the new thread is ready. Your provider, model, reasoning effort, working directory and Git changes stay in place.
 
-While shell commands run, the footer reads `working`. Chat shows each active command beside a cyan `$`. Commands in the same shell call appear separately, with each pipeline kept together.
+The footer shows a spinner and elapsed time while connecting or working. While shell commands run, chat shows each active command beside `$`. Commands in the same shell call appear separately, with each pipeline kept together. If you scroll up during a reply, a count above the draft shows how many new lines arrived. Scroll back to the bottom to resume following the reply.
+
+### Appearance
+
+The default `TSH_THEME=auto` uses the background hint in `COLORFGBG` when available and otherwise assumes a dark terminal. Use `TSH_THEME=light tsh` or `TSH_THEME=dark tsh` to select a palette. For a transparent background, use `TSH_THEME=terminal tsh` to keep the terminal’s own palette and background. Low-color terminals use the same fallback. A nonempty `NO_COLOR` disables colors.
 
 ## Model and reasoning effort
 
@@ -91,7 +99,7 @@ At 180 columns or wider, the diff sits to the right of chat. On smaller terminal
 - **Modified** files (yellow `M`) show **HEAD** and **Current** side by side when each side has at least 80 terminal columns available for code. Narrower panes show one unified diff with wrapped lines. Green `+` marks additions and red `-` marks removals.
 - **Renamed** files (cyan `R`) show `old path → new path`. A pure rename stays on one line. Enter and Right open a comparison only when the content changed. TurtleShell uses Git’s rename detection and also pairs unstaged deletions with byte-identical untracked files. An unstaged move with edits can appear as a deletion and an addition until Git recognizes the rename.
 
-The diff opens as a list of changed files. Each file starts collapsed and shows its status and line counts. Added text appears in green, removed text in red, and unchanged text in the terminal’s default color. All lines keep the terminal’s background.
+The diff opens as a list of changed files. Each file starts collapsed and shows its status and line counts. Additions and removals use subtle green and red backgrounds. On paired lines, bold colored text identifies the changed words in both unified and side-by-side views. Unpaired or very long lines use a single foreground color.
 
 Press Tab to focus the list. Use Up and Down to move the `❯` to a file, then press Enter to view just that file. Press Enter again or Esc to return to your place in the list. You can also preview files inline with Right and collapse them with Left.
 
@@ -109,7 +117,8 @@ Use the mouse wheel or trackpad to scroll the pane under the pointer without cha
 
 | Key | Action |
 | --- | --- |
-| Tab | Focus the file list from chat, or return to chat from either diff mode |
+| `/` in an empty idle draft | Show command suggestions |
+| Tab | Complete a command when suggestions are open, otherwise switch between chat and the diff |
 | Enter in chat | Send your message |
 | Ctrl+P in idle chat | Choose the model and reasoning effort |
 | `/new` in idle chat | Start a fresh conversation with the selected model |

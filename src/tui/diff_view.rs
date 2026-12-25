@@ -6,14 +6,16 @@ use crossterm::event::KeyCode;
 use ratatui::{
     Frame,
     layout::{Constraint, Layout, Rect},
-    style::{Color, Stylize},
+    style::{Style, Stylize},
     text::Line,
     widgets::{Paragraph, Wrap},
 };
+use similar::{DiffTag, TextDiff};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
 use super::plain_text;
+use super::theme::{self, THEME as T};
 use crate::diff::{Compact, FileDiff, FileStatus, Report, Row};
 
 const GUTTER: u16 = 8;
@@ -222,7 +224,7 @@ impl FileLayout {
         let added = self.mode == Mode::Added;
         let (old, new, changed) = match self.row(file, row) {
             Row::Note(note) => {
-                frame.render_widget(format!("   {note}").dark_gray(), line);
+                frame.render_widget(format!("   {note}").fg(T.muted), line);
                 return;
             }
             Row::Lines {
@@ -239,22 +241,25 @@ impl FileLayout {
             _ => text.len(),
         };
         let gutter = self.gutter(file, line.width);
-        let mut content = plain_text(&text[byte..end]);
+        let content = if changed || added {
+            let positive = added || after;
+            let other = if positive { old } else { new };
+            tint(frame, line, positive);
+            changed_line(text, other.as_ref().map(|(_, s)| &**s), positive, byte..end)
+        } else {
+            Line::from(plain_text(&text[byte..end]))
+        };
         if added {
-            content = content.green();
             if byte == 0 {
                 let digits = usize::from(gutter - 2);
-                frame.render_widget(format!("{number:>digits$}").dark_gray(), line);
+                frame.render_widget(format!("{number:>digits$}").fg(T.muted), line);
             }
         } else {
             let (sign, color) = match (changed, after) {
-                (true, false) => ("-", Color::Red),
-                (true, true) => ("+", Color::Green),
-                _ => (" ", Color::DarkGray),
+                (true, false) => ("-", T.removed),
+                (true, true) => ("+", T.added),
+                _ => (" ", T.muted),
             };
-            if changed {
-                content = content.fg(color);
-            }
             if byte == 0 {
                 let digits = line_digits(file);
                 let numbers = if gutter == 2 {
@@ -273,7 +278,7 @@ impl FileLayout {
                     format!(" {number:>digits$} ")
                 };
                 frame.render_widget(
-                    Line::from(vec![numbers.dark_gray(), sign.fg(color).bold()]),
+                    Line::from(vec![numbers.fg(T.muted), sign.fg(color).bold()]),
                     line,
                 );
             }
@@ -635,14 +640,14 @@ impl DiffView {
         if self.focused {
             let mut title = Line::from(DIFF_TITLE.bold());
             if self.in_content() && self.layouts[self.selected].mode == Mode::Unified {
-                title.push_span(" · unified".dark_gray());
+                title.push_span(" · unified".fg(T.muted));
             }
             if self.files.len() > 1 {
                 self.summary.draw_counts(frame, header, title.width(), None);
             }
             frame.render_widget(title, header);
         } else {
-            let hint = Line::from(vec!["Tab".bold(), " files".dark_gray()]);
+            let hint = Line::from(vec!["Tab".bold(), " files".fg(T.muted)]);
             let mut title = header;
             if header.width as usize > DIFF_TITLE.len() + hint.width() {
                 title.width -= hint.width() as u16;
@@ -650,7 +655,7 @@ impl DiffView {
             }
             let name = Line::from(vec![
                 DIFF_TITLE.bold(),
-                format!(" · {}", self.file_count()).dark_gray(),
+                format!(" · {}", self.file_count()).fg(T.muted),
             ]);
             if self.files.len() > 1 {
                 title = self.summary.draw_counts(frame, title, name.width(), None);
@@ -677,7 +682,7 @@ impl DiffView {
             let message = self.empty_status(usize::MAX);
             let message = Paragraph::new(plain_text(&message))
                 .centered()
-                .dark_gray()
+                .fg(T.muted)
                 .wrap(Wrap { trim: false });
             let height = message.line_count(body.width).min(body.height as usize) as u16;
             let y = body.y + (body.height - height) / 2;
@@ -714,7 +719,7 @@ impl DiffView {
             if split {
                 let Some(labels) = lines.next() else { break };
                 frame.render_widget(" HEAD".bold(), left.intersection(labels));
-                frame.render_widget("│".dark_gray(), rule.intersection(labels));
+                frame.render_widget("│".fg(T.rule), rule.intersection(labels));
                 frame.render_widget(" Current".bold(), right.intersection(labels));
             }
             // A wide modified file should not pan a shorter single-column file out of view.
@@ -724,24 +729,24 @@ impl DiffView {
                 .min(layout.width(file).saturating_sub(width));
             for (index, line) in (skip..height).zip(&mut lines) {
                 if split {
-                    frame.render_widget("│".dark_gray(), rule.intersection(line));
+                    frame.render_widget("│".fg(T.rule), rule.intersection(line));
                 }
                 match layout.row(file, index) {
                     Row::Note(note) => {
                         let area = if split { left.intersection(line) } else { line };
-                        frame.render_widget(format!("   {note}").dark_gray(), area);
+                        frame.render_widget(format!("   {note}").fg(T.muted), area);
                     }
                     Row::Lines {
                         before,
                         after,
                         changed,
                     } => {
-                        for (column, value, sign, color) in [
-                            (left, before, "-", Color::Red),
-                            (right, after, "+", Color::Green),
-                        ] {
+                        for (column, value, other, positive) in
+                            [(left, before, after, false), (right, after, before, true)]
+                        {
                             if let Some((number, text)) = value {
-                                let marker = changed.then_some((sign, color));
+                                let marker = changed
+                                    .then_some((positive, other.as_ref().map(|(_, s)| &**s)));
                                 draw_line(
                                     frame,
                                     if split {
@@ -781,7 +786,7 @@ impl DiffView {
         }
         let summary = Line::from(format!("{summary} "))
             .right_aligned()
-            .dark_gray();
+            .fg(T.muted);
         let mut hints = keys;
         if keys.width as usize >= summary.width() + 22 {
             hints.width -= summary.width() as u16 + 1;
@@ -800,7 +805,7 @@ impl DiffView {
                     " a all ·"
                 };
                 if hints.width < toggle.width() as u16 + 11 {
-                    frame.render_widget(toggle.trim_end_matches(" ·"), hints);
+                    frame.render_widget(theme::keys(toggle.trim_end_matches(" ·")), hints);
                     return;
                 }
             }
@@ -819,7 +824,7 @@ impl DiffView {
                 _ => " Enter view",
             }
         };
-        frame.render_widget(Line::from(vec![toggle.into(), footer.into()]), hints);
+        frame.render_widget(theme::keys(&format!("{toggle}{footer}")), hints);
     }
 }
 
@@ -894,8 +899,8 @@ impl DiffSummary {
         area.width = start as u16;
         let mut x = area.right();
         for (count, width, sign, color) in [
-            (added, plus, '+', Color::Green),
-            (removed, minus, '-', Color::Red),
+            (added, plus, '+', T.added),
+            (removed, minus, '-', T.removed),
         ] {
             if count > 0 {
                 let column = Rect::new(x, area.y, width as u16, area.height);
@@ -911,15 +916,18 @@ impl DiffSummary {
 
     fn draw_title(&self, frame: &mut Frame, area: Rect, file: &FileDiff, selected: bool) {
         let pointer = if selected {
-            "❯".cyan().bold()
+            frame
+                .buffer_mut()
+                .set_style(area, Style::new().bg(T.selection));
+            "❯".fg(T.accent).bold()
         } else {
             " ".into()
         };
         let label = match file.status {
-            FileStatus::Added => " A ".green(),
-            FileStatus::Deleted => " U ".red(),
-            FileStatus::Modified => " M ".yellow(),
-            FileStatus::Renamed(_) => " R ".cyan(),
+            FileStatus::Added => " A ".fg(T.added),
+            FileStatus::Deleted => " U ".fg(T.removed),
+            FileStatus::Modified => " M ".fg(T.warning),
+            FileStatus::Renamed(_) => " R ".fg(T.accent),
         };
         let status = Line::from(vec![pointer, label]);
         let area = self.draw_counts(frame, area, status.width() + name_width(file), Some(file));
@@ -931,14 +939,14 @@ impl DiffSummary {
             ..area
         };
         let path = file.path.to_string_lossy();
-        let path = Line::from(plain_text(&path));
+        let path = file_name(&path);
         let path = if selected { path.bold() } else { path };
         // Keep both filenames visible when the directories need truncating.
         if let FileStatus::Renamed(old) = &file.status
             && width as usize >= RENAME_ARROW.width() + 4
         {
             let old = old.to_string_lossy();
-            let old = Line::from(plain_text(&old)).style(path.style);
+            let old = file_name(&old).style(path.style);
             let space = width as usize - RENAME_ARROW.width();
             let left = old
                 .width()
@@ -961,24 +969,91 @@ impl DiffSummary {
     }
 }
 
+fn file_name(path: &str) -> Line<'_> {
+    let split = path.rfind('/').map_or(0, |i| i + 1);
+    Line::from(vec![
+        plain_text(&path[..split]).fg(T.muted),
+        plain_text(&path[split..]),
+    ])
+}
+
+fn tint(frame: &mut Frame, area: Rect, positive: bool) {
+    let bg = if positive { T.addition } else { T.deletion };
+    frame.buffer_mut().set_style(area, Style::new().bg(bg));
+}
+
+// Compare complete lines before clipping to the visible wrapped segment.
+// Word boundaries preserve Unicode clusters and separate identifiers from punctuation.
+fn changed_line<'a>(
+    text: &'a str,
+    other: Option<&str>,
+    positive: bool,
+    visible: std::ops::Range<usize>,
+) -> Line<'a> {
+    let color = if positive { T.added } else { T.removed };
+    let Some(other) = other.filter(|s| s.len().max(text.len()) <= 4096) else {
+        return Line::from(plain_text(&text[visible]).fg(color));
+    };
+    let current: Vec<_> = text.split_word_bounds().collect();
+    let peer: Vec<_> = other.split_word_bounds().collect();
+    let (old, new) = if positive {
+        (&peer, &current)
+    } else {
+        (&current, &peer)
+    };
+    let diff = TextDiff::configure()
+        .timeout(std::time::Duration::from_millis(1))
+        .diff_slices(old, new);
+    let mut line = Line::default();
+    let mut start = 0;
+    for op in diff.ops() {
+        let range = if positive {
+            op.new_range()
+        } else {
+            op.old_range()
+        };
+        let end = start + current[range].iter().map(|s| s.len()).sum::<usize>();
+        let slice = start.max(visible.start)..end.min(visible.end);
+        if !slice.is_empty() {
+            let span = plain_text(&text[slice]);
+            line.push_span(if op.tag() == DiffTag::Equal {
+                span
+            } else {
+                span.fg(color).bold()
+            });
+        }
+        start = end;
+        if end >= visible.end {
+            break;
+        }
+    }
+    line
+}
+
 fn draw_line(
     frame: &mut Frame,
     mut area: Rect,
     number: usize,
     text: &str,
-    marker: Option<(&str, Color)>,
+    marker: Option<(bool, Option<&str>)>,
     offset: u16,
 ) {
-    let mut content = plain_text(text);
-    let gutter = if let Some((sign, color)) = marker {
-        content = content.fg(color);
+    let mut content = Line::from(plain_text(text));
+    let gutter = if let Some((positive, other)) = marker {
+        tint(frame, area, positive);
+        let (sign, color) = if positive {
+            ("+", T.added)
+        } else {
+            ("-", T.removed)
+        };
+        content = changed_line(text, other, positive, 0..text.len());
         Line::from(vec![
             format!("{number:>5} ").bold(),
-            sign.fg(color),
+            sign.fg(color).bold(),
             " ".into(),
         ])
     } else {
-        Line::from(format!("{number:>5}   ")).dark_gray()
+        Line::from(format!("{number:>5}   ")).fg(T.muted)
     };
     let gutter_area = Rect {
         width: area.width.min(GUTTER),
@@ -997,7 +1072,11 @@ fn draw_line(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ratatui::{Terminal, backend::TestBackend, style::Modifier};
+    use ratatui::{
+        Terminal,
+        backend::TestBackend,
+        style::{Color, Modifier},
+    };
 
     fn report(files: &[(&str, usize)]) -> Report {
         Report {
@@ -1094,10 +1173,10 @@ mod tests {
         let file = Arc::get_mut(&mut files.files[0]).unwrap();
         let mut terminal = Terminal::new(TestBackend::new(12, 2)).unwrap();
         for (status, letter, color) in [
-            (FileStatus::Added, "A", Color::Green),
-            (FileStatus::Deleted, "U", Color::Red),
-            (FileStatus::Modified, "M", Color::Yellow),
-            (FileStatus::Renamed("a".into()), "R", Color::Cyan),
+            (FileStatus::Added, "A", T.added),
+            (FileStatus::Deleted, "U", T.removed),
+            (FileStatus::Modified, "M", T.warning),
+            (FileStatus::Renamed("a".into()), "R", T.accent),
         ] {
             file.status = status;
             terminal
@@ -1112,7 +1191,7 @@ mod tests {
                 assert_eq!(buffer[(2, y)].fg, color);
                 let path = &buffer[(4, y)];
                 assert_eq!(path.symbol(), if letter == "R" { "a" } else { "f" });
-                assert_eq!(path.bg, Color::Reset);
+                assert_eq!(path.bg, if y == 1 { T.selection } else { Color::Reset });
                 assert!(!path.modifier.contains(Modifier::REVERSED));
                 assert_eq!(path.modifier.contains(Modifier::BOLD), y == 1);
             }
@@ -1408,17 +1487,57 @@ mod tests {
     }
 
     #[test]
-    fn diff_colors_signs_and_changed_text_on_the_terminal_background() {
+    fn both_diff_modes_emphasize_changed_tokens_and_preserve_context() {
+        let mut report = report(&[("file.rs", 1)]);
+        let file = Arc::get_mut(&mut report.files[0]).unwrap();
+        file.status = FileStatus::Modified;
+        file.rows[0] = Row::Lines {
+            before: Some((1, "timeout(5)".into())),
+            after: Some((1, "timeout(15)".into())),
+            changed: true,
+        };
+        let mut view = DiffView::default();
+        view.update(Ok(report));
+        view.handle(KeyCode::Enter);
+        for width in [40, 200] {
+            let mut terminal = Terminal::new(TestBackend::new(width, 10)).unwrap();
+            terminal.draw(|f| view.draw(f, f.area())).unwrap();
+            let b = terminal.backend().buffer();
+            let mut seen = 0;
+            for row in b.content.chunks(width as usize) {
+                for (i, cell) in row.iter().enumerate() {
+                    if cell.symbol() != "(" {
+                        continue;
+                    }
+                    assert_eq!(cell.fg, Color::Reset);
+                    assert!(!cell.modifier.contains(Modifier::BOLD));
+                    let positive = row[i + 1].symbol() == "1";
+                    assert_eq!(cell.bg, if positive { T.addition } else { T.deletion });
+                    assert_eq!(row[i + 1].fg, if positive { T.added } else { T.removed });
+                    assert!(row[i + 1].modifier.contains(Modifier::BOLD));
+                    seen += 1;
+                }
+            }
+            assert_eq!(seen, 2);
+        }
+        let text = "变量(12345)";
+        let row = changed_line(text, Some("变量(678)"), true, "变量(12".len()..text.len());
+        assert_eq!(row.to_string(), "345)");
+        assert!(row.spans[0].style.add_modifier.contains(Modifier::BOLD));
+    }
+
+    #[test]
+    fn diff_tints_only_changed_rows_and_colors_signs() {
         let mut terminal = Terminal::new(TestBackend::new(24, 3)).unwrap();
         terminal
             .draw(|frame| {
-                for (y, sign, color) in [(0, "-", Color::Red), (1, "+", Color::Green)] {
+                for y in 0..2 {
                     draw_line(
                         frame,
                         Rect::new(0, y, 24, 1),
                         12,
                         "code",
-                        Some((sign, color)),
+                        Some((y == 1, None)),
                         0,
                     );
                 }
@@ -1426,11 +1545,14 @@ mod tests {
             })
             .unwrap();
         let buffer = terminal.backend().buffer();
-        assert_eq!(buffer[(6, 0)].fg, Color::Red);
-        assert_eq!(buffer[(6, 1)].fg, Color::Green);
-        for (y, color) in [(0, Color::Red), (1, Color::Green), (2, Color::Reset)] {
+        assert_eq!(buffer[(6, 0)].fg, T.removed);
+        assert_eq!(buffer[(6, 1)].fg, T.added);
+        for (y, color) in [(0, T.removed), (1, T.added), (2, Color::Reset)] {
             for x in 0..24 {
-                assert_eq!(buffer[(x, y)].bg, Color::Reset);
+                assert_eq!(
+                    buffer[(x, y)].bg,
+                    [T.deletion, T.addition, Color::Reset][y as usize]
+                );
             }
             for x in GUTTER..GUTTER + 4 {
                 assert_eq!(buffer[(x, y)].fg, color);
@@ -1448,13 +1570,13 @@ mod tests {
             .draw(|frame| view.draw(frame, frame.area()))
             .unwrap();
         let buffer = terminal.backend().buffer();
-        assert_eq!(buffer[(3, 1)].fg, Color::Green);
+        assert_eq!(buffer[(3, 1)].fg, T.added);
         assert_eq!(buffer[(1, 2)].symbol(), "1");
-        assert_eq!(buffer[(1, 2)].fg, Color::DarkGray);
+        assert_eq!(buffer[(1, 2)].fg, T.muted);
         assert_eq!(buffer[(4, 2)].symbol(), "n");
-        assert_eq!(buffer[(4, 2)].fg, Color::Green);
+        assert_eq!(buffer[(4, 2)].fg, T.added);
         for x in 0..50 {
-            assert_eq!(buffer[(x, 2)].bg, Color::Reset);
+            assert_eq!(buffer[(x, 2)].bg, T.addition);
         }
         assert_eq!(view.max_pan, 0);
     }

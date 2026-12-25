@@ -5,11 +5,12 @@ use ratatui::{
     layout::{Constraint, Layout, Rect},
     style::{Style, Stylize},
     text::{Line, Span},
-    widgets::{Block, Borders, Clear, List, ListState, Padding},
+    widgets::{Block, BorderType, Borders, Clear, List, ListState, Padding},
 };
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
+use super::theme::{self, THEME as T};
 use super::{Action, SessionInfo, plain_text};
 use crate::session::{Model, Selection};
 
@@ -104,8 +105,10 @@ impl ModelPicker {
             " Model / effort "
         };
         let mut block = Block::bordered()
-            .title(title.bold())
-            .border_style(Style::new().dark_gray())
+            .border_type(BorderType::Rounded)
+            .title(title.fg(T.accent).bold())
+            .style(Style::new().bg(T.surface))
+            .border_style(Style::new().fg(T.rule))
             .padding(Padding::horizontal(1));
         if width >= 44 && self.models.len() + 6 > height as usize {
             let position = format!(" {}/{} ", self.selected + 1, self.models.len());
@@ -136,15 +139,20 @@ impl ModelPicker {
             .map(|name| plain_text(name).width())
             .max()
             .unwrap_or_default();
-        let rows = self.models.iter().map(|model| {
-            let mut line = Line::from(plain_text(&model.name));
+        let rows = self.models.iter().enumerate().map(|(index, model)| {
+            let name = plain_text(&model.name);
+            let mut line = Line::from(if index == self.selected {
+                name.fg(T.accent).bold()
+            } else {
+                name
+            });
             if model.name == info.model && model.provider == info.provider {
-                line.push_span(" ✓".green());
+                line.push_span(" ✓".fg(T.success));
             }
-            if let Some(provider) = &model.provider {
-                let space = (name_width + 4).saturating_sub(line.width());
-                line.push_span(" ".repeat(space));
-                let label = plain_text(provider).dark_gray();
+            let space = (name_width + 4).saturating_sub(line.width());
+            line.push_span(" ".repeat(space));
+            if provider_width > 0 {
+                let label = plain_text(model.provider.as_deref().unwrap_or_default()).fg(T.muted);
                 let gap = provider_width - label.width() + 2;
                 line.push_span(label);
                 line.push_span(" ".repeat(gap));
@@ -157,17 +165,22 @@ impl ModelPicker {
         });
         let models = List::new(rows)
             .highlight_symbol("❯ ")
-            .highlight_style(Style::new().cyan().bold());
+            .highlight_style(Style::new().bg(T.selection));
         let mut state = ListState::default().with_selected(Some(self.selected));
         frame.render_stateful_widget(models, list, &mut state);
-        frame.render_widget(Block::new().borders(Borders::TOP).dark_gray(), divider);
+        frame.render_widget(Block::new().borders(Borders::TOP).fg(T.rule), divider);
 
         let model = &self.models[self.selected];
         let mut line = Line::from("Effort  ".bold());
         if let Some(index) = self.effort_index() {
             for (i, level) in model.efforts.iter().enumerate() {
                 if i == index {
-                    line.push_span(plain_text(&level.name).cyan().bold().reversed());
+                    line.push_span(
+                        format!("[{}]", plain_text(&level.name).content)
+                            .fg(T.accent)
+                            .bg(T.selection)
+                            .bold(),
+                    );
                 } else {
                     line.push_span(plain_text(&level.name));
                 }
@@ -182,7 +195,7 @@ impl ModelPicker {
                 };
                 line = Line::from(vec![
                     label.into(),
-                    plain_text(&level.name).cyan().bold(),
+                    plain_text(&level.name).fg(T.accent).bold(),
                     " ›".into(),
                 ]);
             }
@@ -191,7 +204,7 @@ impl ModelPicker {
                 description,
             );
         } else {
-            line.push_span("Not configurable".dark_gray());
+            line.push_span("Not configurable".fg(T.muted));
         }
         frame.render_widget(line, effort);
         let help = if hints.width >= 48 {
@@ -199,12 +212,12 @@ impl ModelPicker {
         } else {
             "↑↓  ←→  Enter  Esc"
         };
-        frame.render_widget(help, hints);
+        frame.render_widget(theme::keys(help), hints);
     }
 }
 
 fn detail(text: &str, width: usize) -> Span<'_> {
-    let text = plain_text(text).dark_gray();
+    let text = plain_text(text).fg(T.muted);
     if text.width() <= width {
         return text;
     }
@@ -218,5 +231,5 @@ fn detail(text: &str, width: usize) -> Span<'_> {
         remaining = left;
     }
     prefix.push('…');
-    prefix.dark_gray()
+    prefix.fg(T.muted)
 }
