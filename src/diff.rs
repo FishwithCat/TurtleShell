@@ -116,10 +116,16 @@ impl FileDiff {
 
     fn compare(&mut self, old: &str, new: &str) {
         const CONTEXT: usize = 3;
-        fn line(index: usize, lines: &[&str], width: &mut u16) -> (usize, Arc<str>) {
-            let text = lines[index];
+        fn line(
+            index: usize,
+            text: &str,
+            other: Option<&str>,
+            width: &mut u16,
+        ) -> (usize, Arc<str>) {
             let mut value = text.trim_end_matches(['\n', '\r']).replace('\t', "    ");
-            if text.ends_with("\r\n") {
+            if text.ends_with("\r\n")
+                && other.is_some_and(|s| s.ends_with('\n') && !s.ends_with("\r\n"))
+            {
                 value.push_str(" ␍");
             } else if !text.ends_with('\n') {
                 value.push_str(" ⏎ missing newline");
@@ -150,11 +156,12 @@ impl FileDiff {
             for i in 0..len {
                 let mut width = 0;
                 let index = self.rows.len();
-                let before =
-                    (i < left.len()).then(|| line(left.start + i, diff.old_slices(), &mut width));
+                let old_line = (i < left.len()).then(|| diff.old_slices()[left.start + i]);
+                let new_line = (i < right.len()).then(|| diff.new_slices()[right.start + i]);
+                let before = old_line.map(|text| line(left.start + i, text, new_line, &mut width));
                 // Unchanged lines share their formatted text across both columns.
                 let after = if changed {
-                    (i < right.len()).then(|| line(right.start + i, diff.new_slices(), &mut width))
+                    new_line.map(|text| line(right.start + i, text, old_line, &mut width))
                 } else {
                     before
                         .as_ref()
@@ -698,6 +705,27 @@ pub(crate) mod tests {
                 .rows
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn marks_crlf_only_when_paired_with_lf() {
+        for (old, new, left, right) in [
+            ("a\r\n", "a\r\n", Some("a"), Some("a")),
+            ("a\r\n", "b\r\n", Some("a"), Some("b")),
+            ("a\r\n", "a\n", Some("a ␍"), Some("a")),
+            ("a\n", "b\r\n", Some("a"), Some("b ␍")),
+            ("a\r\n", "", Some("a"), None),
+            ("", "b\r\n", None, Some("b")),
+            ("a\r\n", "a", Some("a"), Some("a ⏎ missing newline")),
+        ] {
+            let mut diff = FileDiff::new("f".into(), FileStatus::Modified);
+            diff.compare(old, new);
+            let Row::Lines { before, after, .. } = &diff.rows[0] else {
+                panic!("expected a diff row");
+            };
+            assert_eq!(before.as_ref().map(|(_, s)| s.as_ref()), left);
+            assert_eq!(after.as_ref().map(|(_, s)| s.as_ref()), right);
+        }
     }
 
     #[test]
