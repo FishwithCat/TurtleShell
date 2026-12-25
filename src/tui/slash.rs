@@ -122,15 +122,15 @@ impl Chat {
         });
         frame.render_stateful_widget(
             List::new(rows)
-                .style(Style::new().bg(T.surface))
+                .style(T.panel(T.surface))
                 .highlight_symbol("❯ ")
-                .highlight_style(Style::new().bg(T.selection)),
+                .highlight_style(Style::new().bg(T.wash)),
             list,
             &mut state,
         );
         if show_hint {
             frame.render_widget(
-                hint.bg(T.surface),
+                hint.style(T.panel(T.surface)),
                 Rect::new(panel.x, list.bottom(), panel.width, 1),
             );
         }

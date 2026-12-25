@@ -107,7 +107,7 @@ impl ModelPicker {
         let mut block = Block::bordered()
             .border_type(BorderType::Rounded)
             .title(title.fg(T.accent).bold())
-            .style(Style::new().bg(T.surface))
+            .style(T.panel(T.surface))
             .border_style(Style::new().fg(T.rule))
             .padding(Padding::horizontal(1));
         if width >= 44 && self.models.len() + 6 > height as usize {
@@ -165,7 +165,7 @@ impl ModelPicker {
         });
         let models = List::new(rows)
             .highlight_symbol("❯ ")
-            .highlight_style(Style::new().bg(T.selection));
+            .highlight_style(Style::new().bg(T.wash));
         let mut state = ListState::default().with_selected(Some(self.selected));
         frame.render_stateful_widget(models, list, &mut state);
         frame.render_widget(Block::new().borders(Borders::TOP).fg(T.rule), divider);
@@ -178,7 +178,7 @@ impl ModelPicker {
                     line.push_span(
                         format!("[{}]", plain_text(&level.name).content)
                             .fg(T.accent)
-                            .bg(T.selection)
+                            .bg(T.wash)
                             .bold(),
                     );
                 } else {

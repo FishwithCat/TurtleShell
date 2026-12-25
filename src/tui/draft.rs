@@ -12,6 +12,7 @@ use super::{T, plain_text};
 pub(super) struct Draft {
     pub(super) text: String,
     pub(super) cursor: usize,
+    pub(super) tail_phase: bool,
     // Sorted, non-overlapping byte ranges in the displayed text. A literal
     // "[Pasted …]" from the user must never substitute a stored payload.
     pastes: Vec<Paste>,
@@ -82,6 +83,9 @@ impl Draft {
     }
 
     pub(super) fn insert(&mut self, text: &str) {
+        if !text.is_ascii() {
+            self.tail_phase = !self.tail_phase;
+        }
         for p in &mut self.pastes {
             if p.range.start >= self.cursor {
                 p.range.start += text.len();

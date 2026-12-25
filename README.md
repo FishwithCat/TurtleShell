@@ -35,7 +35,7 @@ The footer shows a spinner and elapsed time while connecting or working. While s
 
 ### Appearance
 
-The default `TSH_THEME=auto` uses the background hint in `COLORFGBG` when available and otherwise assumes a dark terminal. Use `TSH_THEME=light tsh` or `TSH_THEME=dark tsh` to select a palette. For a transparent background, use `TSH_THEME=terminal tsh` to keep the terminal’s own palette and background. Low-color terminals use the same fallback. A nonempty `NO_COLOR` disables colors.
+The default `TSH_THEME=auto` uses the background hint in `COLORFGBG` when available and falls back to the light palette when the hint is missing. Use `TSH_THEME=light tsh` or `TSH_THEME=dark tsh` to select a palette. For a transparent background, use `TSH_THEME=terminal tsh` to keep the terminal’s own palette and background. Low-color terminals use the same fallback. A nonempty `NO_COLOR` disables colors.
 
 ## Model and reasoning effort
 
@@ -90,16 +90,16 @@ Each path appears once. TurtleShell uses [similar](https://github.com/mitsuhiko/
 
 Chat fills the terminal when the working tree is clean. The footer shows `Working tree clean` when space allows. Committing or reverting the last change closes the diff automatically.
 
-With changes, the diff opens above chat and grows with its contents up to 60% of the space above the input box. Press Tab to focus the diff and raise the limit to 80%. The draft stays in place and dims until you return to chat with Tab.
+With changes, the diff opens above chat and grows with its contents up to 60% of the space above the input box. Press Tab to focus the diff and raise the limit to 80%. The input box stays visible with a muted prompt and draft until you return to chat with Tab.
 
-At 180 columns or wider, the diff sits to the right of chat. On smaller terminals without room to stack both panes (under 40 columns or 18 rows), Tab switches between full-screen views. When chat hides pending changes, the footer shows a shortcut such as `Tab 1 file` if space permits.
+At 180 columns or wider, the diff sits to the right of chat. On smaller terminals without room to stack both panes (under 40 columns or 18 rows), Tab switches the pane above the input box between chat and the diff. When chat hides pending changes, the footer shows a shortcut such as `Tab 1 file` if space permits.
 
 - **Added** files (green `A`) wrap long lines to fit the pane. Line numbers appear once per source line. A new empty file shows `Empty file` until you save content.
 - **Deleted** files (red `U`) use the full diff width and mark each removed line with a red `-`.
 - **Modified** files (yellow `M`) show **HEAD** and **Current** side by side when each side has at least 80 terminal columns available for code. Narrower panes show one unified diff with wrapped lines. Green `+` marks additions and red `-` marks removals.
 - **Renamed** files (cyan `R`) show `old path → new path`. A pure rename stays on one line. Enter and Right open a comparison only when the content changed. TurtleShell uses Git’s rename detection and also pairs unstaged deletions with byte-identical untracked files. An unstaged move with edits can appear as a deletion and an addition until Git recognizes the rename.
 
-The diff opens as a list of changed files. Each file starts collapsed and shows its status and line counts. Additions and removals use subtle green and red backgrounds. On paired lines, bold colored text identifies the changed words in both unified and side-by-side views. Unpaired or very long lines use a single foreground color.
+The diff opens as a list of changed files. Each file starts collapsed and shows its status and line counts. Additions and removals use subtle green and red backgrounds. On paired lines, bold text with a slightly stronger tint identifies the changed words in both unified and side-by-side views. Unpaired or very long lines use a single foreground color.
 
 Press Tab to focus the list. Use Up and Down to move the `❯` to a file, then press Enter to view just that file. Press Enter again or Esc to return to your place in the list. You can also preview files inline with Right and collapse them with Left.
 

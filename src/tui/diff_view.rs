@@ -6,7 +6,7 @@ use crossterm::event::KeyCode;
 use ratatui::{
     Frame,
     layout::{Constraint, Layout, Rect},
-    style::{Style, Stylize},
+    style::Stylize,
     text::Line,
     widgets::{Paragraph, Wrap},
 };
@@ -278,7 +278,7 @@ impl FileLayout {
                     format!(" {number:>digits$} ")
                 };
                 frame.render_widget(
-                    Line::from(vec![numbers.fg(T.muted), sign.fg(color).bold()]),
+                    Line::from(vec![numbers.fg(color), sign.fg(color).bold()]),
                     line,
                 );
             }
@@ -916,9 +916,6 @@ impl DiffSummary {
 
     fn draw_title(&self, frame: &mut Frame, area: Rect, file: &FileDiff, selected: bool) {
         let pointer = if selected {
-            frame
-                .buffer_mut()
-                .set_style(area, Style::new().bg(T.selection));
             "❯".fg(T.accent).bold()
         } else {
             " ".into()
@@ -979,7 +976,7 @@ fn file_name(path: &str) -> Line<'_> {
 
 fn tint(frame: &mut Frame, area: Rect, positive: bool) {
     let bg = if positive { T.addition } else { T.deletion };
-    frame.buffer_mut().set_style(area, Style::new().bg(bg));
+    frame.buffer_mut().set_style(area, T.panel(bg));
 }
 
 // Compare complete lines before clipping to the visible wrapped segment.
@@ -1019,7 +1016,13 @@ fn changed_line<'a>(
             line.push_span(if op.tag() == DiffTag::Equal {
                 span
             } else {
-                span.fg(color).bold()
+                span.fg(color)
+                    .bg(if positive {
+                        T.added_mark
+                    } else {
+                        T.removed_mark
+                    })
+                    .bold()
             });
         }
         start = end;
@@ -1048,7 +1051,7 @@ fn draw_line(
         };
         content = changed_line(text, other, positive, 0..text.len());
         Line::from(vec![
-            format!("{number:>5} ").bold(),
+            format!("{number:>5} ").fg(color),
             sign.fg(color).bold(),
             " ".into(),
         ])
@@ -1191,7 +1194,7 @@ mod tests {
                 assert_eq!(buffer[(2, y)].fg, color);
                 let path = &buffer[(4, y)];
                 assert_eq!(path.symbol(), if letter == "R" { "a" } else { "f" });
-                assert_eq!(path.bg, if y == 1 { T.selection } else { Color::Reset });
+                assert_eq!(path.bg, Color::Reset);
                 assert!(!path.modifier.contains(Modifier::REVERSED));
                 assert_eq!(path.modifier.contains(Modifier::BOLD), y == 1);
             }
@@ -1509,11 +1512,19 @@ mod tests {
                     if cell.symbol() != "(" {
                         continue;
                     }
-                    assert_eq!(cell.fg, Color::Reset);
+                    assert_eq!(cell.fg, T.ink);
                     assert!(!cell.modifier.contains(Modifier::BOLD));
                     let positive = row[i + 1].symbol() == "1";
                     assert_eq!(cell.bg, if positive { T.addition } else { T.deletion });
                     assert_eq!(row[i + 1].fg, if positive { T.added } else { T.removed });
+                    assert_eq!(
+                        row[i + 1].bg,
+                        if positive {
+                            T.added_mark
+                        } else {
+                            T.removed_mark
+                        }
+                    );
                     assert!(row[i + 1].modifier.contains(Modifier::BOLD));
                     seen += 1;
                 }

@@ -281,9 +281,6 @@ const TICK: Duration = Duration::from_millis(120);
 
 fn spinner(elapsed: Duration) -> &'static str {
     const FRAMES: [&str; 10] = ["⠋ ", "⠙ ", "⠹ ", "⠸ ", "⠼ ", "⠴ ", "⠦ ", "⠧ ", "⠇ ", "⠏ "];
-    if elapsed < TICK {
-        return "● ";
-    }
     FRAMES[(elapsed.as_millis() / TICK.as_millis()) as usize % FRAMES.len()]
 }
 
@@ -311,7 +308,7 @@ impl Role {
 
     fn style(self) -> Style {
         match self {
-            Self::User => Style::new().bg(T.surface),
+            Self::User => T.panel(T.surface),
             Self::Agent => Style::new(),
             Self::Command | Self::Status => Style::new().fg(T.muted),
             Self::Error => Style::new().fg(T.error),
@@ -616,8 +613,10 @@ impl Chat {
         let show_diff = self.diff.focused || !self.diff.is_empty();
         let side_by_side = show_diff && frame.area().width >= 180;
         let stacked = show_diff && !side_by_side && area.height >= 17 && area.width >= 38;
-        let hidden = show_diff && !side_by_side && !stacked && !self.diff.focused;
-        let min_history = if side_by_side { 3 } else { 1 }; // Diff header, body and keys.
+        let single_pane = show_diff && !side_by_side && !stacked;
+        let hidden = single_pane && !self.diff.focused;
+        let diff_only = single_pane && self.diff.focused;
+        let min_history = if side_by_side || diff_only { 3 } else { 1 }; // Diff header, body and keys.
         if let Some(previous) = snapshot {
             // Preserve the cursor and the new-lines badge while animating only the footer.
             if !self.diff.focused {
@@ -662,13 +661,13 @@ impl Chat {
             }
             return;
         }
-        if self.diff.focused && !side_by_side && !stacked {
-            self.draw_diff(frame, area);
-            return;
-        }
         // Some terminals insert IME preedit text at the cursor, shifting the rest
         // of that row. Keep the diff off input rows.
         let menu_area = self.draw_input(frame, area, min_history);
+        if diff_only {
+            self.draw_diff(frame, menu_area);
+            return;
+        }
         let history = menu_area;
         let history = if side_by_side {
             let [chat, divider, diff] = Layout::horizontal([
@@ -728,21 +727,28 @@ impl Chat {
         ])
         .areas(area);
 
-        let inactive = self.diff.focused || self.picker.is_some();
-        let background = if inactive { T.surface } else { T.input };
-        frame
-            .buffer_mut()
-            .set_style(input, Style::new().bg(background));
         let [marker, editor] = Layout::horizontal([Constraint::Length(2), Constraint::Min(1)])
             .areas(input.inner(Margin::new(0, 1)));
-        if inactive {
-            frame.render_widget(draft.fg(T.muted).dim(), editor);
+        if self.diff.focused || self.picker.is_some() {
+            frame.buffer_mut().set_style(input, T.panel(T.surface));
+            frame.render_widget("❯".fg(T.muted), marker);
+            frame.render_widget(draft.fg(T.muted), editor);
         } else {
-            // Use the existing outer margin, keeping the IME cursor at column 3.
-            for y in input.top()..input.bottom() {
-                frame.render_widget("▎".fg(T.accent), Rect::new(input.x - 1, y, 1, 1));
-            }
+            frame.buffer_mut().set_style(input, T.panel(T.wash));
             frame.render_widget(Role::User.icon(), marker);
+            // IME preedit can erase trailing cells without changing Ratatui's
+            // cached frame. Alternate the invisible foreground of padding on
+            // each Unicode commit so the backend repaints it, even across wraps.
+            if self.draft.tail_phase && T.wash != Color::Reset {
+                for (line, mut tail) in draft.lines.iter().zip(editor.rows()) {
+                    let used = line.width().min(tail.width as usize) as u16;
+                    tail.x += used;
+                    tail.width -= used;
+                    frame
+                        .buffer_mut()
+                        .set_style(tail, Style::new().fg(Color::Reset));
+                }
+            }
             frame.render_widget(draft, editor);
             frame.set_cursor_position(Position::new(editor.x + cursor.x, editor.y + cursor.y));
         }
@@ -759,30 +765,36 @@ impl Chat {
         let mut model = Line::from(plain_text(&info.model).bold().fg(Color::Reset));
         let width = area.width as usize;
         let mut wrap_status = false;
-        let (icon, status, color) = if !self.prompts.is_empty() {
-            ("● ", "input required", T.warning)
-        } else if self.turn_id.is_none() {
-            ("○ ", "idle", T.muted)
-        } else if self.status == STOPPING {
-            ("● ", STOPPING, T.warning)
-        } else if !self.commands.is_empty() || self.waiting() {
-            ("● ", "working", T.accent)
-        } else if self.status.is_empty() {
-            ("● ", "streaming", T.streaming)
-        } else {
-            // A detailed tool status can move into history to protect the shortcuts.
-            let budget = width.saturating_sub("● working ".width());
-            let actions = self.footer_actions(budget, hidden_diff);
-            if plain_text(&self.status).width() + 3 + model.width().max(actions.width()) <= width {
-                ("● ", self.status.as_str(), T.accent)
-            } else {
-                wrap_status = true;
-                ("● ", "working", T.accent)
-            }
-        };
         let elapsed = self.elapsed();
         let running = self.turn_id.is_some() && self.prompts.is_empty();
-        let icon = if running { spinner(elapsed) } else { icon };
+        let icon = if running {
+            spinner(elapsed)
+        } else if self.prompts.is_empty() {
+            "○ "
+        } else {
+            "● "
+        };
+        let (status, color) = if !self.prompts.is_empty() {
+            ("input required", T.warning)
+        } else if self.turn_id.is_none() {
+            ("idle", T.muted)
+        } else if self.status == STOPPING {
+            (STOPPING, T.warning)
+        } else if !self.commands.is_empty() || self.waiting() {
+            ("working", T.accent)
+        } else if self.status.is_empty() {
+            ("streaming", T.streaming)
+        } else {
+            // A detailed tool status can move into history to protect the shortcuts.
+            let budget = width.saturating_sub(icon.width() + "working ".width());
+            let actions = self.footer_actions(budget, hidden_diff);
+            if plain_text(&self.status).width() + 3 + model.width().max(actions.width()) <= width {
+                (self.status.as_str(), T.accent)
+            } else {
+                wrap_status = true;
+                ("working", T.accent)
+            }
+        };
         let mut left = Line::from(vec![icon.fg(color), plain_text(status).fg(color)]);
         if running && elapsed.as_secs() > 0 {
             let timer = format!(" {}s", elapsed.as_secs());
@@ -948,7 +960,7 @@ impl Chat {
                 while let Some(next) = rows.next_if(|l| l.style.bg == bg) {
                     group.push(next);
                 }
-                let style = bg.map_or(role.style(), |color| role.style().bg(color));
+                let style = bg.map_or(role.style(), |color| T.panel(color));
                 let paragraph = Paragraph::new(group)
                     .style(style)
                     .wrap(Wrap { trim: false });
@@ -1147,14 +1159,17 @@ mod tests {
         for (row, color) in [
             (0, T.surface),
             (2, Color::Reset),
-            (3, T.code),
+            (3, T.surface),
             (4, Color::Reset),
-            (10, T.input),
-            (12, T.input),
+            (10, T.wash),
+            (12, T.wash),
         ] {
             assert_eq!(b[(58, row)].bg, color);
         }
-        assert_eq!(b[(0, 11)].symbol(), "▎");
+        assert_eq!(b[(3, 0)].fg, T.ink);
+        assert_eq!(b[(9, 3)].fg, T.ink);
+        assert_eq!(b[(3, 11)].fg, T.ink);
+        assert!((10..=12).all(|y| b[(0, y)].symbol() == " "));
         assert_eq!(b[(3, 11)].symbol(), "中");
         assert_eq!(
             terminal.get_cursor_position().unwrap(),
@@ -1461,16 +1476,25 @@ mod tests {
     }
 
     #[test]
+    fn spinner_animates_from_the_first_frame() {
+        assert_eq!(spinner(Duration::ZERO), "⠋ ");
+        assert_eq!(spinner(TICK), "⠙ ");
+        assert_eq!(spinner(TICK * 10), "⠋ ");
+    }
+
+    fn animated_status(footer: &str) -> &str {
+        let (icon, status) = footer.trim_start().split_once(' ').unwrap();
+        assert!(icon.chars().count() == 1 && "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏".contains(icon));
+        status
+    }
+
+    #[test]
     fn footer_colors_follow_the_turn() {
         let mut chat = Chat::default();
         assert_status_color(&mut chat, T.muted);
         chat.started("turn1".into());
         assert_status_color(&mut chat, T.accent);
-        assert!(
-            render(&mut chat, 80, 12)[11]
-                .trim_start()
-                .starts_with("● working · ")
-        );
+        assert!(animated_status(&render(&mut chat, 80, 12)[11]).starts_with("working · "));
         chat.update(Update::Status("Editing files…".into()));
         assert_status_color(&mut chat, T.accent);
         chat.update(Update::Delta {
@@ -1506,7 +1530,7 @@ mod tests {
         let mut chat = Chat::default();
         let screen = render(&mut chat, 80, 12);
         assert!(!screen.join("\n").contains("TurtleShell"));
-        assert_eq!(screen[10].trim(), "▎");
+        assert!(screen[10].trim().is_empty());
         assert!(
             screen[11]
                 .trim_start()
@@ -1525,29 +1549,25 @@ mod tests {
         let screen = render(&mut chat, 80, 12);
         assert!(screen[0].contains("❯ test"));
         assert_eq!(screen[2].trim(), "$ cargo test --locked");
-        assert_eq!(screen[8].trim(), "▎");
-        assert!(
-            screen[11]
-                .trim_start()
-                .starts_with("● working · /work/project")
-        );
+        assert!(screen[8].trim().is_empty());
+        assert!(animated_status(&screen[11]).starts_with("working · /work/project"));
         assert_eq!(screen.join("\n").matches("$ cargo test").count(), 1);
 
         let screen = render(&mut chat, 22, 12);
         assert!(screen[2].contains("$ cargo test"));
-        assert!(screen[11].trim_start().starts_with("● working"));
+        assert!(animated_status(&screen[11]).starts_with("working"));
         assert!(screen[11].trim_end().ends_with("Esc cancel"));
         chat.update(Update::CommandFinished {
             item_id: "cmd".into(),
         });
         let screen = render(&mut chat, 80, 12);
         assert!(screen[2].trim().is_empty());
-        assert!(screen[11].contains("● working"));
+        assert!(animated_status(&screen[11]).starts_with("working"));
         chat.update(Update::Delta {
             item_id: "item".into(),
             text: "done".into(),
         });
-        assert!(render(&mut chat, 22, 12)[11].contains("● streaming"));
+        assert!(animated_status(&render(&mut chat, 22, 12)[11]).starts_with("streaming"));
         chat.update(Update::Finished(Ok("done".into())));
         assert!(render(&mut chat, 22, 12)[11].contains("○ idle"));
     }
@@ -1571,7 +1591,7 @@ mod tests {
                 .map(|text| text.split('│').next().unwrap().trim())
                 .collect();
             assert_eq!(entries, ["pwd", "ls | wc -l", "cargo test"]);
-            assert!(screen[17].trim_start().starts_with("● working · "));
+            assert!(animated_status(&screen[17]).starts_with("working · "));
         }
 
         chat.update(Update::CommandFinished {
@@ -1612,7 +1632,7 @@ mod tests {
         assert_eq!(buffer[(1, 0)].symbol(), "❯");
         assert_eq!(buffer[(1, 0)].fg, T.accent);
         assert!(buffer[(1, 0)].modifier.contains(Modifier::BOLD));
-        assert_eq!(buffer[(3, 0)].fg, Color::Reset);
+        assert_eq!(buffer[(3, 0)].fg, T.ink);
         assert!(!buffer[(3, 0)].modifier.contains(Modifier::BOLD));
         assert_eq!(buffer[(1, 2)].symbol(), "●");
         assert_eq!(buffer[(1, 2)].fg, T.success);
@@ -1812,16 +1832,19 @@ mod tests {
         assert_eq!(chat.page + 1, 17);
         let b = terminal.backend().buffer();
         assert_eq!(b[(1, 21)].fg, T.accent);
-        assert_eq!(b[(3, 21)].fg, Color::Reset);
+        assert_eq!(b[(3, 21)].fg, T.ink);
         chat.handle(key(KeyCode::Tab));
         terminal
             .draw(|f| chat.draw(f, &session_info(), None))
             .unwrap();
         let b = terminal.backend().buffer();
         assert_eq!(b[(1, 1)].fg, T.accent);
-        assert_eq!(b[(1, 21)].symbol(), " ");
+        assert_eq!(b[(1, 21)].symbol(), "❯");
+        assert_eq!(b[(1, 21)].fg, T.muted);
         assert_eq!(b[(3, 21)].fg, T.muted);
-        assert!(b[(3, 21)].modifier.contains(Modifier::DIM));
+        assert!(!b[(3, 21)].modifier.contains(Modifier::DIM));
+        assert_eq!(b[(3, 21)].bg, T.surface);
+        assert!((20..=22).all(|y| b[(0, y)].symbol() == " "));
         assert_eq!(chat.draft.text, "draft");
     }
 
@@ -1842,7 +1865,7 @@ mod tests {
         let focused = render(&mut chat, 120, 32);
         assert_eq!(chat.diff_area, Rect::new(1, 0, 118, 3));
         assert!(focused[2].contains("Enter view"));
-        assert_eq!(focused[27].trim(), "first");
+        assert_eq!(focused[27].trim(), "❯ first");
         assert_eq!(focused[28].trim(), "second");
         assert_eq!(focused[29].trim(), "third");
         chat.handle(key(KeyCode::Right));
@@ -1877,11 +1900,68 @@ mod tests {
             assert!(small[h as usize - 1].contains("Tab 1 file"));
             chat.handle(key(KeyCode::Tab));
             let diff = render(&mut chat, w, h);
-            assert_eq!(chat.diff_area, Rect::new(1, 0, w - 2, h - 1));
+            assert_eq!(chat.diff_area, Rect::new(1, 0, w - 2, h - 4));
             assert!(diff[0].contains("Git diff"));
+            assert_eq!(diff[h as usize - 3].trim(), "❯ draft");
             chat.handle(key(KeyCode::Esc));
             assert_eq!(render(&mut chat, w, h), small);
         }
+    }
+
+    #[test]
+    fn diff_focus_keeps_an_empty_editor_visible_and_restores_the_chat_cursor() {
+        for (width, height) in [(220, 48), (80, 24), (38, 12), (80, 7)] {
+            let mut chat = chat_with_diff();
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            let y = height - 3;
+            for code in [KeyCode::Tab, KeyCode::Enter, KeyCode::Tab] {
+                chat.handle(key(code));
+                terminal
+                    .draw(|f| chat.draw(f, &session_info(), None))
+                    .unwrap();
+                let b = terminal.backend().buffer();
+                assert_eq!(b[(1, y)].symbol(), "❯");
+                let bg = if chat.diff.focused { T.surface } else { T.wash };
+                for row in y - 1..=y + 1 {
+                    assert!((1..width - 1).all(|col| b[(col, row)].bg == bg));
+                }
+                assert!(chat.diff_area.bottom() < y);
+            }
+            assert!(!chat.diff.focused);
+            terminal.backend_mut().assert_cursor_position((3, y));
+        }
+    }
+
+    #[test]
+    fn ime_commits_repaint_the_trailing_input_background() {
+        use ratatui::{backend::Backend, buffer::Cell};
+
+        let mut chat = Chat::default();
+        let mut terminal = Terminal::new(TestBackend::new(80, 12)).unwrap();
+        terminal
+            .draw(|f| chat.draw(f, &session_info(), None))
+            .unwrap();
+        for (event, x) in [
+            (key(KeyCode::Char('中')), 5),
+            (key(KeyCode::Char('文')), 7),
+            (Event::Paste("输入".into()), 11),
+        ] {
+            // Simulate an IME clearing the right edge behind Ratatui's back.
+            let blank = Cell::default();
+            terminal
+                .backend_mut()
+                .draw((62..79).map(|col| (col, 9, &blank)))
+                .unwrap();
+            chat.handle(event);
+            terminal
+                .draw(|f| chat.draw(f, &session_info(), None))
+                .unwrap();
+            terminal.backend_mut().assert_cursor_position((x, 9));
+            let buffer = terminal.backend().buffer();
+            assert!((x..79).all(|col| buffer[(col, 9)].bg == T.wash));
+            assert_eq!(buffer[(79, 9)].bg, Color::Reset);
+        }
+        assert_eq!(chat.draft.text, "中文输入");
     }
 
     #[test]

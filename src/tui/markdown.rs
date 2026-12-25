@@ -38,7 +38,7 @@ pub(super) fn lines(text: &str) -> Vec<Line<'_>> {
 
 // Keep streams line-local. Unknown languages and unfinished tokens remain literal.
 fn code<'a>(mut rest: &'a str, language: &str) -> Line<'a> {
-    let mut line = Line::from("│ ".fg(T.rule)).bg(T.code);
+    let mut line = Line::from("│ ".fg(T.rule)).style(T.panel(T.surface));
     let comment = match language {
         "rs" | "rust" | "go" | "js" | "javascript" | "ts" | "typescript" | "tsx" | "jsx" | "c"
         | "cpp" | "java" | "swift" => "//",
@@ -179,7 +179,7 @@ mod tests {
         assert_eq!(rows[0].to_string(), "See src/tui.rs.");
         assert_eq!(rows[0].spans[1].style.fg, Some(T.accent));
         assert_eq!(rows[1].to_string(), "│ let s = \"你好\"; // note");
-        assert_eq!(rows[1].style.bg, Some(T.code));
+        assert_eq!(rows[1].style.bg, Some(T.surface));
         assert_eq!(rows[1].spans[1].style.fg, Some(T.accent));
         assert_eq!(rows[1].spans.last().unwrap().style.fg, Some(T.muted));
     }
