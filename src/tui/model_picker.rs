@@ -11,7 +11,7 @@ use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
 use super::{Action, SessionInfo, plain_text};
-use crate::session::Model;
+use crate::session::{Model, Selection};
 
 pub(super) struct ModelPicker {
     models: Vec<Model>,
@@ -24,7 +24,7 @@ impl ModelPicker {
         ensure!(!models.is_empty(), "Codex returned no available models.");
         let selected = models
             .iter()
-            .position(|m| m.name == info.model)
+            .position(|m| m.name == info.model && m.provider == info.provider)
             .unwrap_or(0);
         Ok(Self {
             models,
@@ -44,10 +44,22 @@ impl ModelPicker {
             .or_else(|| (!model.efforts.is_empty()).then_some(0))
     }
 
-    pub fn selection(&self) -> Action {
+    pub fn handle(&mut self, code: KeyCode) -> Option<Action> {
+        match code {
+            KeyCode::Esc => return Some(Action::None),
+            KeyCode::Enter => {}
+            _ => {
+                self.navigate(code);
+                return None;
+            }
+        }
         let model = &self.models[self.selected];
         let effort = self.effort_index().map(|i| model.efforts[i].name.clone());
-        Action::ApplyModel(model.name.clone(), effort)
+        Some(Action::ApplyModel(Selection {
+            provider: model.provider.clone(),
+            model: model.name.clone(),
+            effort,
+        }))
     }
 
     pub fn navigate(&mut self, code: KeyCode) {
@@ -74,14 +86,18 @@ impl ModelPicker {
     }
 
     pub fn draw(&self, frame: &mut Frame, area: Rect, info: &SessionInfo) {
-        let width = area.width.min(100);
-        let height = (self.models.len() + 6).min(area.height as usize) as u16;
-        let panel = Rect::new(
-            area.x + (area.width - width) / 2,
-            area.y + (area.height - height) / 2,
-            width,
-            height,
-        );
+        let centered = |width: u16, height: u16| {
+            let width = area.width.min(width);
+            let height = area.height.min(height);
+            Rect::new(
+                area.x + (area.width - width) / 2,
+                area.y + (area.height - height) / 2,
+                width,
+                height,
+            )
+        };
+        let panel = centered(100, (self.models.len() + 6).min(u16::MAX as usize) as u16);
+        let (width, height) = (panel.width, panel.height);
         let title = if width >= 30 {
             " Model and reasoning effort "
         } else {
@@ -113,17 +129,29 @@ impl ModelPicker {
             .map(|m| plain_text(&m.name).width())
             .max()
             .unwrap();
+        let provider_width = self
+            .models
+            .iter()
+            .filter_map(|model| model.provider.as_deref())
+            .map(|name| plain_text(name).width())
+            .max()
+            .unwrap_or_default();
         let rows = self.models.iter().map(|model| {
             let mut line = Line::from(plain_text(&model.name));
-            if model.name == info.model {
+            if model.name == info.model && model.provider == info.provider {
                 line.push_span(" ✓".green());
             }
-            if name_width + 18 < list.width as usize {
-                line.push_span(" ".repeat(name_width + 4 - line.width()));
-                line.push_span(detail(
-                    &model.description,
-                    list.width as usize - name_width - 6,
-                ));
+            if let Some(provider) = &model.provider {
+                let space = (name_width + 4).saturating_sub(line.width());
+                line.push_span(" ".repeat(space));
+                let label = plain_text(provider).dark_gray();
+                let gap = provider_width - label.width() + 2;
+                line.push_span(label);
+                line.push_span(" ".repeat(gap));
+            }
+            let remaining = (list.width as usize).saturating_sub(line.width() + 2);
+            if remaining >= 12 {
+                line.push_span(detail(&model.description, remaining));
             }
             line
         });

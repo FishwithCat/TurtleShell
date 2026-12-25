@@ -23,7 +23,9 @@ tsh
 
 You can type while the footer shows `connecting…`. Press Enter to queue your message for delivery when Codex is ready. Esc cancels the queued message and returns to editing. Ctrl+C exits immediately during startup.
 
-Your messages start with a cyan `❯`. The agent’s replies stream beside a green `●`. Chat highlights Markdown headings, bold text and inline code in replies. Fenced code blocks have a vertical line along the left edge. You can draft a follow-up while the agent works and send it once the turn ends. The agent keeps the conversation in memory until you exit.
+Your messages start with a cyan `❯`. The agent’s replies stream beside a green `●`. Chat highlights Markdown headings, bold text and inline code in replies. Fenced code blocks have a vertical line along the left edge. You can draft a follow-up while the agent works and send it once the turn ends. The agent keeps the conversation in memory until you start a new chat or exit.
+
+Type **`/new`** on its own while idle to start a fresh chat. This clears the conversation and its summary once the new thread is ready. Your provider, model, reasoning effort, working directory and Git changes stay in place.
 
 While shell commands run, the footer reads `working`. Chat shows each active command beside a cyan `$`. Commands in the same shell call appear separately, with each pipeline kept together.
 
@@ -31,7 +33,7 @@ While shell commands run, the footer reads `working`. Chat shows each active com
 
 When chat is idle, press **Ctrl+P** to choose a model and reasoning effort together. Your draft stays in place. You can also type `/model` or `/effort` on its own and press Enter to open the same picker.
 
-- **Up / Down** moves between models available from your current Codex provider. A check mark identifies the current model.
+- **Up / Down** moves between your default Codex provider's models and the DeepSeek models. A check mark identifies the current model and provider.
 - **Left / Right** cycles through the highlighted model’s reasoning levels. The picker keeps your preferred level when supported and otherwise starts at the model’s default.
 - **Enter** applies both settings to subsequent messages in the same chat. **Esc** dismisses the picker without changes.
 
@@ -43,6 +45,34 @@ tsh --effort medium "Explain the latest commit."
 ```
 
 These settings last until you exit. TurtleShell leaves your Codex configuration unchanged.
+
+### DeepSeek
+
+Open `/model` and select `deepseek-flash` or `deepseek-v4-pro`. Both support `low`, `high` and `max` reasoning effort. You can also start directly with either model.
+
+```sh
+tsh -m deepseek-flash
+tsh -m deepseek-v4-pro -e high "Review the current diff."
+```
+
+TurtleShell uses the [DeepSeek Responses API](https://api-docs.deepseek.com/guides/responses_api/). For the official endpoint, TurtleShell looks up `DEEPSEEK_API_KEY` in the same order as DeepSeek Harness. `DSH_HOME` defaults to `~/.dsh`.
+
+1. The `refs.DEEPSEEK_API_KEY` entry in `$DSH_HOME/.credentials.yaml` (version 1). On Unix the file must be private to the owner.
+2. The environment inherited by `tsh`.
+3. `.env` in the launch directory.
+4. `$DSH_HOME/.env`.
+
+If no key is available, enter one at the masked terminal prompt. Esc cancels the switch. The key is used only for this run. TurtleShell passes it through the Codex child process environment and never saves it to a file or system keychain. Piped and noninteractive prompts fail with setup instructions when a key is missing.
+
+An existing `[model_providers.deepseek]` configuration can supply its own endpoint and authentication. Custom gateways use their configured credentials. TurtleShell only looks up Harness credentials for the official endpoint. Model metadata lives in a temporary file separate from credentials and chat history.
+
+### Switching providers
+
+**Switches share context automatically.** Select a model and press Enter. Changing providers creates a fresh temporary thread and imports the history before switching. Your next message sends that context to the selected provider. Use `/new` before switching if you want to start without earlier context. The current chat stays active if the switch fails.
+
+The portable history includes completed questions, final replies and brief tool results such as exit codes, file paths and MCP tool names. These can contain private code or data. TurtleShell skips raw tool payloads, approval replies, unfinished turns and internal reasoning.
+
+For long conversations, TurtleShell keeps a readable Codex compaction summary when available, along with recent exchanges. If completed exchanges exceed 256 KiB, the most recent complete exchanges remain intact, always including the latest. At a provider switch, older exchanges can trigger an additional, potentially billable summary request to the **previous provider**. This runs in an isolated ephemeral thread. If a summary is unavailable, TurtleShell keeps bounded local excerpts. Summaries and excerpts may omit details.
 
 ## Git diff
 
@@ -82,6 +112,7 @@ Use the mouse wheel or trackpad to scroll the pane under the pointer without cha
 | Tab | Focus the file list from chat, or return to chat from either diff mode |
 | Enter in chat | Send your message |
 | Ctrl+P in idle chat | Choose the model and reasoning effort |
+| `/new` in idle chat | Start a fresh conversation with the selected model |
 | Ctrl+J | Insert a newline |
 | Left / Right, Home / End | Move the cursor in chat |
 | Ctrl+U | Clear the draft |

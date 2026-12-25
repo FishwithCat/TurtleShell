@@ -1,0 +1,290 @@
+//! Drive the real stdio client against scripted responses, without credentials.
+use super::*;
+use std::{fs, os::unix::fs::PermissionsExt};
+
+async fn connect(dir: &tempfile::TempDir, script: &str) -> Session {
+    let exe = dir.path().join("codex");
+    fs::write(
+        &exe,
+        format!(
+            r#"#!/bin/sh
+set -eu
+receive() {{
+    IFS= read -r line
+    printf '%s\n' "$line" >> requests
+}}
+receive
+echo '{{"id":1,"result":{{}}}}'
+receive
+receive
+echo '{{"id":2,"result":{{"thread":{{"id":"a"}},"modelProvider":"openai","model":"gpt"}}}}'
+{script}
+"#
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
+    let client = Client::launch(exe, dir.path(), true, None, None)
+        .await
+        .unwrap();
+    Session::connect(client, dir.path().into(), None, None, None)
+        .await
+        .unwrap()
+}
+
+fn requests(dir: &tempfile::TempDir) -> Vec<Value> {
+    fs::read_to_string(dir.path().join("requests"))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+fn choose(provider: &str, model: &str) -> Selection {
+    Selection {
+        provider: Some(provider.into()),
+        model: model.into(),
+        effort: Some("high".into()),
+    }
+}
+
+async fn turn(session: &mut Session, prompt: &str) -> Result<String> {
+    let id = session.start_turn(prompt.into()).await?;
+    loop {
+        let event = session.next_event().await?;
+        if let Some(Update::Finished(result)) = session.handle_event(event, Some(&id)).await? {
+            return result;
+        }
+    }
+}
+
+#[tokio::test]
+async fn returns_to_the_original_provider_with_each_exchange_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut session = connect(&dir, r#"
+receive
+echo '{"id":3,"result":{"turn":{"id":"1"}}}'
+echo '{"method":"item/completed","params":{"threadId":"a","turnId":"1","item":{"type":"agentMessage","text":"first answer"}}}'
+echo '{"method":"turn/completed","params":{"threadId":"a","turn":{"id":"1","status":"completed"}}}'
+receive
+echo '{"id":4,"result":{"defaultProviderId":"openai","data":[{"id":"deepseek"}]}}'
+receive
+echo '{"id":5,"result":{"thread":{"id":"b","modelProvider":"deepseek"},"model":"deepseek-flash"}}'
+receive
+echo '{"id":6,"result":{}}'
+receive
+echo '{"id":7,"result":{}}'
+receive
+echo '{"id":8,"result":{"data":[{"model":"gpt"},{"model":"hidden","hidden":true}]}}'
+receive
+echo '{"id":9,"result":{}}'
+receive
+echo '{"id":10,"result":{"turn":{"id":"2"}}}'
+echo '{"method":"item/completed","params":{"threadId":"a","turnId":"2","item":{"type":"agentMessage","text":"stale"}}}'
+echo '{"method":"item/completed","params":{"threadId":"b","turnId":"2","item":{"type":"agentMessage","text":"second answer"}}}'
+echo '{"method":"turn/completed","params":{"threadId":"b","turn":{"id":"2","status":"completed"}}}'
+receive
+echo '{"id":11,"result":{"thread":{"id":"c"},"modelProvider":"openai","model":"gpt"}}'
+receive
+echo '{"id":12,"result":{}}'
+receive
+echo '{"id":13,"result":{}}'
+receive
+echo '{"id":14,"result":{"turn":{"id":"3"}}}'
+"#).await;
+    assert!(session.history.is_empty());
+    assert_eq!(turn(&mut session, "one").await.unwrap(), "first answer");
+    session
+        .set_model(choose("deepseek", "deepseek-flash"), None)
+        .await
+        .unwrap();
+    assert_eq!(session.info().provider.as_deref(), Some("deepseek"));
+    let models = session.models().await.unwrap();
+    assert_eq!(
+        models.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(),
+        ["gpt", "deepseek-flash", "deepseek-v4-pro"]
+    );
+    assert_eq!(models[0].provider.as_deref(), Some("openai"));
+    assert_eq!(models[1].provider.as_deref(), Some("deepseek"));
+    session
+        .set_model(choose("deepseek", "deepseek-v4-pro"), None)
+        .await
+        .unwrap();
+    assert_eq!(turn(&mut session, "two").await.unwrap(), "second answer");
+    session
+        .set_model(choose("openai", "gpt"), None)
+        .await
+        .unwrap();
+    session.start_turn("three".into()).await.unwrap();
+    session.shutdown().await.unwrap();
+
+    let r = requests(&dir);
+    assert_eq!(r[5]["params"]["modelProvider"], "deepseek");
+    assert_eq!(r[5]["params"]["ephemeral"], true);
+    assert!(r[5]["params"]["config"].get("model_providers").is_none());
+    assert_eq!(r[6]["method"], "thread/inject_items");
+    assert_eq!(r[6]["params"]["threadId"], "b");
+    assert_eq!(r[7]["params"]["threadId"], "a");
+    assert_eq!(r[8]["params"]["modelProvider"], "openai");
+    assert_eq!(r[9]["method"], "thread/settings/update");
+    assert_eq!(r[10]["params"]["threadId"], "b");
+    assert_eq!(r[11]["params"]["modelProvider"], "openai");
+    assert_eq!(r[12]["params"]["threadId"], "c");
+    let items = r[12]["params"]["items"].as_array().unwrap();
+    assert_eq!(items.len(), 4);
+    assert_eq!(r[6]["params"]["items"], json!(&items[..2]));
+    for (item, (role, kind, text)) in items.iter().zip([
+        ("user", "input_text", "one"),
+        ("assistant", "output_text", "first answer"),
+        ("user", "input_text", "two"),
+        ("assistant", "output_text", "second answer"),
+    ]) {
+        assert_eq!(
+            *item,
+            json!({"type":"message","role":role,"content":[{"type":kind,"text":text}]})
+        );
+    }
+    assert_eq!(r[14]["params"]["threadId"], "c");
+}
+
+#[tokio::test]
+async fn rejected_history_and_wrong_provider_keep_the_original_thread() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut session = connect(
+        &dir,
+        r#"
+receive
+echo '{"id":3,"result":{"defaultProviderId":"openai","data":[{"id":"deepseek"}]}}'
+receive
+echo '{"id":4,"result":{"thread":{"id":"b"},"modelProvider":"deepseek","model":"deepseek-flash"}}'
+receive
+echo '{"id":5,"error":{"code":-32600,"message":"replay rejected"}}'
+receive
+echo '{"id":6,"result":{}}'
+receive
+echo '{"id":7,"result":{"defaultProviderId":"openai","data":[{"id":"deepseek"}]}}'
+receive
+echo '{"id":8,"result":{"thread":{"id":"c"},"modelProvider":"wrong","model":"deepseek-flash"}}'
+receive
+echo '{"id":9,"result":{}}'
+receive
+echo '{"id":10,"result":{"turn":{"id":"1"}}}'
+"#,
+    )
+    .await;
+    session.history.begin("one".into());
+    session.history.finish("answer");
+    for reason in ["replay rejected", "did not select"] {
+        let err = session
+            .set_model(choose("deepseek", "deepseek-flash"), None)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains(reason));
+        assert_eq!(session.info().model, "gpt");
+        assert_eq!(session.history.items().len(), 2);
+    }
+    session.start_turn("still here".into()).await.unwrap();
+    session.shutdown().await.unwrap();
+    let r = requests(&dir);
+    for (i, thread) in [(6, "b"), (9, "c")] {
+        assert_eq!(r[i]["method"], "thread/unsubscribe");
+        assert_eq!(r[i]["params"]["threadId"], thread);
+    }
+    assert_eq!(r[10]["params"]["threadId"], "a");
+}
+
+#[tokio::test]
+async fn new_chat_resets_history_only_after_a_successful_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut session = connect(
+        &dir,
+        r#"
+receive
+echo '{"id":3,"error":{"code":-32600,"message":"refused"}}'
+receive
+echo '{"id":4,"result":{"thread":{"id":"fresh"},"modelProvider":"openai","model":"gpt"}}'
+receive
+echo '{"id":5,"result":{}}'
+receive
+echo '{"id":6,"result":{"turn":{"id":"t"}}}'
+"#,
+    )
+    .await;
+    session.thread.info.effort = Some("high".into());
+    session.history.begin("private".into());
+    session.history.finish("old answer");
+    session.history.save_summary(Some("old summary".into()));
+    assert!(session.new_chat().await.is_err());
+    assert_eq!(session.thread.id, "a");
+    assert_eq!(session.history.items().len(), 3);
+    session.new_chat().await.unwrap();
+    assert!(session.history.items().is_empty());
+    session.start_turn("fresh question".into()).await.unwrap();
+    session.shutdown().await.unwrap();
+    let r = requests(&dir);
+    assert_eq!(r[4]["method"], "thread/start");
+    assert_eq!(r[4]["params"]["model"], "gpt");
+    assert_eq!(r[4]["params"]["modelProvider"], "openai");
+    assert_eq!(r[4]["params"]["config"]["model_reasoning_effort"], "high");
+    assert_eq!(r[5]["params"]["threadId"], "a");
+    assert_eq!(r[6]["params"]["threadId"], "fresh");
+    assert!(!format!("{r:?}").contains("old summary"));
+    assert!(r.iter().all(|req| req["method"] != "thread/inject_items"));
+}
+
+#[tokio::test]
+async fn overflow_compacts_only_older_turns_on_source_before_switching() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut session = connect(&dir,r#"
+receive
+echo '{"id":3,"result":{"defaultProviderId":"openai","data":[{"id":"deepseek"}]}}'
+receive
+echo '{"id":4,"result":{"thread":{"id":"b"},"modelProvider":"deepseek","model":"deepseek-flash"}}'
+receive
+echo '{"id":5,"result":{"thread":{"id":"summary"},"modelProvider":"openai","model":"gpt"}}'
+receive
+echo '{"id":6,"result":{}}'
+receive
+echo '{"method":"item/started","params":{"threadId":"summary","item":{"type":"contextCompaction"}}}'
+echo '{"id":7,"result":{}}'
+echo '{"method":"rawResponseItem/completed","params":{"threadId":"other","item":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ignore"}]}}}'
+echo '{"method":"rawResponseItem/completed","params":{"threadId":"summary","item":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"use Rust"}]}}}'
+echo '{"method":"item/completed","params":{"threadId":"summary","item":{"type":"contextCompaction"}}}'
+receive
+echo '{"id":8,"result":{}}'
+receive
+echo '{"id":9,"result":{}}'
+receive
+echo '{"id":10,"result":{}}'
+"#).await;
+    session.history.begin("original request".into());
+    session.history.finish(&"a".repeat(140000));
+    session.history.begin("latest request".into());
+    session.history.finish(&"b".repeat(140000));
+    session
+        .set_model(choose("deepseek", "deepseek-flash"), None)
+        .await
+        .unwrap();
+    assert_eq!(
+        session.next_event().await.unwrap()["params"]["threadId"],
+        "other"
+    );
+    session.shutdown().await.unwrap();
+    let r = requests(&dir);
+    assert_eq!(r[5]["params"]["modelProvider"], "openai");
+    assert_eq!(
+        r[6]["params"]["items"][0]["content"][0]["text"],
+        "original request"
+    );
+    assert_eq!(r[6]["params"]["items"].as_array().unwrap().len(), 2);
+    assert_eq!(r[7]["method"], "thread/compact/start");
+    assert_eq!(r[8]["params"]["threadId"], "summary");
+    assert_eq!(r[9]["params"]["threadId"], "b");
+    let items = &r[9]["params"]["items"];
+    assert_eq!(items.as_array().unwrap().len(), 3);
+    assert_eq!(
+        items[0]["content"][0]["text"],
+        "[Earlier conversation summary]\nuse Rust"
+    );
+    assert_eq!(items[1]["content"][0]["text"], "latest request");
+}

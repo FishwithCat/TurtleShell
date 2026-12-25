@@ -16,6 +16,15 @@ fn run(server: &str, key: Option<&str>) -> (Output, Vec<Value>) {
 }
 
 fn run_with_args(server: &str, key: Option<&str>, args: &[&str]) -> (Output, Vec<Value>) {
+    run_with_keys(server, key, None, args)
+}
+
+fn run_with_keys(
+    server: &str,
+    key: Option<&str>,
+    deepseek_key: Option<&str>,
+    args: &[&str],
+) -> (Output, Vec<Value>) {
     let dir = tempfile::tempdir().unwrap();
     let codex = dir.path().join("desktop-codex");
     fs::write(
@@ -42,9 +51,14 @@ receive
     command
         .current_dir(dir.path())
         .env("PATH", dir.path())
+        .env("DSH_HOME", dir.path().join("isolated-dsh"))
         .env_remove("TSH_CODEX")
         .env("CODEX_APP_RUNTIME_CLI_PATH", &codex)
-        .env_remove("CODEX_API_KEY");
+        .env_remove("CODEX_API_KEY")
+        .env_remove("DEEPSEEK_API_KEY");
+    if let Some(key) = deepseek_key {
+        command.env("DEEPSEEK_API_KEY", key);
+    }
     if let Some(key) = key {
         command.env("CODEX_API_KEY", key);
     }
@@ -200,4 +214,81 @@ fn explicit_path_override_reports_a_missing_local_cli() {
         .unwrap();
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("Install the Codex CLI"));
+}
+
+#[test]
+fn default_deepseek_model_checks_credentials_before_the_first_prompt() {
+    let server = r#"
+echo '{"id":2,"result":{"thread":{"id":"implicit"},"model":"deepseek-flash","modelProvider":"deepseek","reasoningEffort":"high"}}'
+receive
+echo '{"id":3,"result":{"defaultProviderId":"deepseek","data":[{"id":"deepseek","baseUrl":"https://api.deepseek.com","settings":{"auth":{"mode":"env","envKey":"DEEPSEEK_API_KEY"}}}]}}'
+if receive; then
+    echo '{"id":4,"result":{"thread":{"id":"configured"},"model":"deepseek-flash","modelProvider":"deepseek"}}'
+    receive
+    echo '{"id":5,"result":{}}'
+    receive
+    echo '{"id":6,"result":{"turn":{"id":"first"}}}'
+    echo '{"method":"item/completed","params":{"threadId":"configured","turnId":"first","item":{"type":"agentMessage","text":"done"}}}'
+    echo '{"method":"turn/completed","params":{"threadId":"configured","turn":{"id":"first","status":"completed"}}}'
+fi
+"#;
+    let (output, requests) = run_with_args(server, None, &[]);
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("DEEPSEEK_API_KEY"));
+    assert_eq!(requests[3]["method"], "modelProvider/list");
+    assert!(requests.iter().all(|req| req["method"] != "turn/start"));
+
+    let (output, requests) = run_with_keys(server, None, Some("dummy-secret"), &[]);
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, b"done\n");
+    assert_eq!(requests[4]["params"]["modelProvider"], "deepseek");
+    assert_eq!(requests[5]["method"], "thread/unsubscribe");
+    assert_eq!(requests[6]["params"]["threadId"], "configured");
+    assert!(!format!("{requests:?}").contains("dummy-secret"));
+}
+
+#[test]
+fn deepseek_uses_a_thread_local_catalog_and_never_serializes_the_key() {
+    let server = r#"
+echo '{"id":2,"result":{"defaultProviderId":"openai","data":[{"id":"openai"}]}}'
+if receive; then
+    echo '{"id":3,"result":{"thread":{"id":"t"},"model":"deepseek-flash","modelProvider":"deepseek"}}'
+    if receive; then
+        echo '{"id":4,"result":{"turn":{"id":"a"}}}'
+        echo '{"method":"item/completed","params":{"threadId":"t","turnId":"a","item":{"type":"agentMessage","text":"done"}}}'
+        echo '{"method":"turn/completed","params":{"threadId":"t","turn":{"id":"a","status":"completed"}}}'
+    fi
+fi
+"#;
+    let args = ["-m", "deepseek-flash", "-e", "max"];
+    let (output, requests) = run_with_keys(server, None, Some("dummy-secret"), &args);
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, b"done\n");
+    assert!(!format!("{requests:?}").contains("dummy-secret"));
+    assert_eq!(requests[2]["method"], "modelProvider/list");
+    let params = &requests[3]["params"];
+    assert_eq!(params["modelProvider"], "deepseek");
+    assert_eq!(params["ephemeral"], true);
+    let config = &params["config"];
+    assert_eq!(config["model_reasoning_effort"], "max");
+    let provider = &config["model_providers"]["deepseek"];
+    assert_eq!(provider["env_key"], "DEEPSEEK_API_KEY");
+    assert_eq!(provider["base_url"], "https://api.deepseek.com");
+    assert_eq!(provider["wire_api"], "responses");
+    assert!(!std::path::Path::new(config["model_catalog_json"].as_str().unwrap()).exists());
+
+    let (output, requests) = run_with_args(server, None, &args);
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("DEEPSEEK_API_KEY"));
+    assert_eq!(requests.len(), 3);
+
+    let (output, requests) = run_with_keys(
+        server,
+        None,
+        Some("fake"),
+        &["-m", "deepseek-flash", "-e", "medium"],
+    );
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("Unsupported reasoning effort"));
+    assert!(requests.iter().all(|r| r["method"] != "turn/start"));
 }

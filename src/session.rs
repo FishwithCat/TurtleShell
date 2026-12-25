@@ -5,9 +5,17 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::{
+    credentials::Secret,
     prompt::{FileUpdateChange, Prompt, Reply},
     rpc::{Client, RequestId},
 };
+
+mod deepseek;
+pub use deepseek::MissingKey;
+mod history;
+#[cfg(all(test, unix))]
+mod tests;
+use history::History;
 
 pub enum Update {
     Delta { item_id: String, text: String },
@@ -26,8 +34,17 @@ pub struct SessionInfo {
     pub cwd: PathBuf,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct Selection {
+    pub provider: Option<String>,
+    pub model: String,
+    pub effort: Option<String>,
+}
+
 #[derive(Deserialize)]
 pub struct Model {
+    #[serde(skip)]
+    pub provider: Option<String>,
     #[serde(rename = "model")]
     pub name: String,
     #[serde(default)]
@@ -55,10 +72,17 @@ struct ModelPage {
     next_cursor: Option<String>,
 }
 
+struct Thread {
+    id: String,
+    info: SessionInfo,
+    deepseek: Option<deepseek::Setup>,
+}
+
 pub struct Session {
     client: Client,
-    thread_id: String,
-    pub info: SessionInfo,
+    thread: Thread,
+    default_provider: Option<String>,
+    history: History,
     answer: Option<String>,
     patches: HashMap<(String, String), Vec<FileUpdateChange>>,
 }
@@ -69,42 +93,65 @@ impl Session {
         model: Option<String>,
         effort: Option<String>,
         interactive: bool,
+        input: Option<&Secret>,
     ) -> Result<Self> {
         // Let Codex inherit the working directory. An explicit thread/start cwd can grant trust.
-        let mut client = Client::start(&cwd, interactive).await?;
-        let mut params = json!({"ephemeral":true});
-        if let Some(model) = model {
-            params["model"] = model.into();
+        let client = Client::start(&cwd, interactive).await?;
+        Self::connect(client, cwd, model, effort, input).await
+    }
+
+    async fn connect(
+        mut client: Client,
+        cwd: PathBuf,
+        model: Option<String>,
+        effort: Option<String>,
+        input: Option<&Secret>,
+    ) -> Result<Self> {
+        let provider = model
+            .as_deref()
+            .is_some_and(deepseek::is_model)
+            .then_some(deepseek::ID);
+        let (thread, replacement) = Thread::start(
+            &mut client,
+            cwd,
+            provider,
+            model.as_deref(),
+            effort.as_deref(),
+            input,
+        )
+        .await?;
+        if let Some(next) = replacement {
+            let _ = std::mem::replace(&mut client, next).shutdown().await;
         }
-        if let Some(level) = &effort {
-            params["config"] = json!({"model_reasoning_effort": level});
-        }
-        let session = client.call("thread/start", params).await?;
-        let thread_id = field(&session["thread"], "id")?.to_owned();
-        let model = field(&session, "model")?;
+        let default_provider = match &thread.deepseek {
+            Some(setup) => Some(setup.default_provider.clone()),
+            None => thread.info.provider.clone(),
+        };
         let mut session = Self {
             client,
-            thread_id,
-            info: SessionInfo {
-                cwd: session["cwd"].as_str().map(PathBuf::from).unwrap_or(cwd),
-                model: model.into(),
-                effort: session["reasoningEffort"].as_str().map(str::to_owned),
-                provider: session["modelProvider"]
-                    .as_str()
-                    .or_else(|| session["thread"]["modelProvider"].as_str())
-                    .map(str::to_owned),
-            },
+            thread,
+            default_provider,
+            history: History::default(),
             answer: None,
             patches: HashMap::new(),
         };
+        // Without -m we only learn the configured provider from thread/start.
+        // Apply the same credential lookup before sending the first message.
+        if session.thread.needs_deepseek_setup(&session.info().model) {
+            let mut selected = session.info().selection();
+            if effort.is_some() {
+                selected.effort = effort.clone();
+            }
+            session.replace_thread(selected, input, false).await?;
+        }
         // Codex accepts arbitrary effort strings at thread creation. Check known models
         // before sending a prompt, without restricting unlisted custom models.
         if let Some(level) = effort
             && let Some(model) = session
-                .models()
+                .active_models()
                 .await?
                 .iter()
-                .find(|m| m.name == session.info.model)
+                .find(|m| m.name == session.info().model)
         {
             ensure!(
                 model.efforts.iter().any(|e| e.name == level),
@@ -115,17 +162,31 @@ impl Session {
         Ok(session)
     }
 
-    pub async fn models(&mut self) -> Result<Vec<Model>> {
+    pub fn info(&self) -> &SessionInfo {
+        &self.thread.info
+    }
+
+    async fn active_models(&mut self) -> Result<Vec<Model>> {
+        if self.thread.deepseek.is_some() {
+            return Ok(deepseek::models().collect());
+        }
+        self.default_models().await
+    }
+
+    async fn default_models(&mut self) -> Result<Vec<Model>> {
         let mut models = Vec::new();
         let mut params = json!({});
-        if let Some(provider) = self.info.provider.as_deref() {
+        if let Some(provider) = self.default_provider.as_deref() {
             params["modelProvider"] = provider.into();
         }
         loop {
             let page: ModelPage =
                 serde_json::from_value(self.client.call("model/list", params.clone()).await?)
                     .context("Invalid model list from Codex")?;
-            models.extend(page.data.into_iter().filter(|model| !model.hidden));
+            for mut model in page.data.into_iter().filter(|model| !model.hidden) {
+                model.provider = self.default_provider.clone();
+                models.push(model);
+            }
             let Some(cursor) = page.next_cursor else {
                 return Ok(models);
             };
@@ -133,14 +194,99 @@ impl Session {
         }
     }
 
-    pub async fn set_model(&mut self, model: String, effort: Option<String>) -> Result<()> {
-        let mut params = json!({"threadId": self.thread_id, "model": model});
+    pub async fn models(&mut self) -> Result<Vec<Model>> {
+        let mut models = self.default_models().await?;
+        if self.default_provider.as_deref() == Some(deepseek::ID) {
+            // A custom provider without a catalog can get Codex's bundled GPT list.
+            models.retain(|m| m.name.starts_with("deepseek-"));
+        }
+        for model in deepseek::models() {
+            if !models
+                .iter()
+                .any(|m| m.provider == model.provider && m.name == model.name)
+            {
+                models.push(model);
+            }
+        }
+        Ok(models)
+    }
+
+    pub async fn set_model(&mut self, selection: Selection, input: Option<&Secret>) -> Result<()> {
+        if self.needs_new_thread(&selection) {
+            return self.replace_thread(selection, input, true).await;
+        }
+        let Selection { model, effort, .. } = selection;
+        let mut params = json!({"threadId": self.thread.id, "model": model});
         if let Some(level) = effort.as_deref() {
             params["effort"] = level.into();
         }
         self.client.call("thread/settings/update", params).await?;
-        self.info.model = model;
-        self.info.effort = effort;
+        self.thread.info.model = model;
+        self.thread.info.effort = effort;
+        Ok(())
+    }
+
+    fn needs_new_thread(&self, selection: &Selection) -> bool {
+        selection.provider != self.thread.info.provider
+            || self.thread.needs_deepseek_setup(&selection.model)
+    }
+
+    pub fn will_summarize(&self, selection: &Selection) -> bool {
+        self.needs_new_thread(selection) && self.history.needs_summary()
+    }
+
+    pub async fn new_chat(&mut self) -> Result<()> {
+        let current = self.info().selection();
+        self.replace_thread(current, None, false).await?;
+        self.history = History::default();
+        Ok(())
+    }
+
+    async fn replace_thread(
+        &mut self,
+        selection: Selection,
+        input: Option<&Secret>,
+        replay: bool,
+    ) -> Result<()> {
+        let (candidate, mut replacement) = Thread::start(
+            &mut self.client,
+            self.thread.info.cwd.clone(),
+            selection.provider.as_deref(),
+            Some(&selection.model),
+            selection.effort.as_deref(),
+            input,
+        )
+        .await?;
+
+        if replay && self.history.needs_summary() {
+            let input = self.history.summary_input();
+            let summary = self.thread.summarize(&mut self.client, input).await.ok();
+            self.history.save_summary(summary);
+        }
+
+        let target = replacement.as_mut().unwrap_or(&mut self.client);
+        if replay
+            && !self.history.is_empty()
+            && let Err(err) = target
+                .call(
+                    "thread/inject_items",
+                    json!({
+                        "threadId":candidate.id, "items":self.history.items()
+                    }),
+                )
+                .await
+        {
+            candidate.unsubscribe(target).await;
+            return Err(err);
+        }
+        let previous = std::mem::replace(&mut self.thread, candidate);
+        self.patches.clear();
+        self.answer = None;
+        if let Some(next) = replacement {
+            let _ = std::mem::replace(&mut self.client, next).shutdown().await;
+        } else {
+            previous.unsubscribe(&mut self.client).await;
+        }
         Ok(())
     }
 
@@ -154,13 +300,15 @@ impl Session {
             .call(
                 "turn/start",
                 json!({
-                    "threadId": self.thread_id,
+                    "threadId": self.thread.id,
                     "input": [{"type":"text","text":text,"text_elements":[]}],
                 }),
             )
             .await?;
+        let id = field(&response["turn"], "id")?.to_owned();
         self.answer = None;
-        Ok(field(&response["turn"], "id")?.to_owned())
+        self.history.begin(text);
+        Ok(id)
     }
 
     pub async fn interrupt(&mut self, turn_id: &str) -> Result<()> {
@@ -168,7 +316,7 @@ impl Session {
             .call(
                 "turn/interrupt",
                 json!({
-                    "threadId": self.thread_id, "turnId": turn_id
+                    "threadId": self.thread.id, "turnId": turn_id
                 }),
             )
             .await?;
@@ -223,14 +371,17 @@ impl Session {
         turn_id: Option<&str>,
     ) -> Result<Option<Update>> {
         let current =
-            |id: &Value| p["threadId"] == self.thread_id && turn_id.is_some_and(|turn| id == turn);
+            |id: &Value| p["threadId"] == self.thread.id && turn_id.is_some_and(|turn| id == turn);
         let item = &p["item"];
         let turn = &p["turn"];
+        if current(&p["turnId"]) {
+            self.history.observe(method, item);
+        }
         match method {
-            "thread/settings/updated" if p["threadId"] == self.thread_id => {
+            "thread/settings/updated" if p["threadId"] == self.thread.id => {
                 let settings = &p["threadSettings"];
-                self.info.model = field(settings, "model")?.to_owned();
-                self.info.effort = settings["effort"].as_str().map(str::to_owned);
+                self.thread.info.model = field(settings, "model")?.to_owned();
+                self.thread.info.effort = settings["effort"].as_str().map(str::to_owned);
                 Ok(None)
             }
             "serverRequest/resolved" => Ok(Some(Update::Resolved(serde_json::from_value(
@@ -274,6 +425,9 @@ impl Session {
                 Ok(current(&p["turnId"]).then_some(Update::Status(status)))
             }
             "item/completed" => {
+                if current(&p["turnId"]) {
+                    self.history.tool(item);
+                }
                 match field(item, "type")? {
                     "commandExecution" if current(&p["turnId"]) => {
                         return Ok(Some(Update::CommandFinished {
@@ -308,10 +462,144 @@ impl Session {
                             .map_or_else(|| format!("Turn {status}."), str::to_owned),
                     )),
                 };
+                if let Ok(text) = &answer {
+                    self.history.finish(text);
+                }
                 Ok(Some(Update::Finished(answer)))
             }
             _ => Ok(None),
         }
+    }
+}
+
+impl SessionInfo {
+    fn selection(&self) -> Selection {
+        Selection {
+            provider: self.provider.clone(),
+            model: self.model.clone(),
+            effort: self.effort.clone(),
+        }
+    }
+}
+
+impl Thread {
+    fn needs_deepseek_setup(&self, model: &str) -> bool {
+        self.deepseek.is_none()
+            && self.info.provider.as_deref() == Some(deepseek::ID)
+            && deepseek::is_model(model)
+    }
+
+    async fn start(
+        client: &mut Client,
+        cwd: PathBuf,
+        provider: Option<&str>,
+        model: Option<&str>,
+        effort: Option<&str>,
+        input: Option<&Secret>,
+    ) -> Result<(Self, Option<Client>)> {
+        let mut params = json!({"ephemeral":true});
+        if client.interactive {
+            params["experimentalRawEvents"] = true.into();
+        }
+        if let Some(id) = provider {
+            params["modelProvider"] = id.into();
+        }
+        if let Some(model) = model {
+            params["model"] = model.into();
+        }
+        if let Some(level) = effort {
+            params["config"] = json!({"model_reasoning_effort": level});
+        }
+        let (deepseek, mut replacement) = if provider == Some(deepseek::ID) {
+            let (setup, replacement) = deepseek::Setup::load(client, &cwd, input).await?;
+            setup.configure(&mut params);
+            (Some(setup), replacement)
+        } else {
+            (None, None)
+        };
+        let client = replacement.as_mut().unwrap_or(client);
+        let response = client.call("thread/start", params).await?;
+        let thread_id = field(&response["thread"], "id")?.to_owned();
+        let info = SessionInfo {
+            cwd: response["cwd"].as_str().map(PathBuf::from).unwrap_or(cwd),
+            model: field(&response, "model")?.into(),
+            effort: response["reasoningEffort"].as_str().map(str::to_owned),
+            provider: response["modelProvider"]
+                .as_str()
+                .or_else(|| response["thread"]["modelProvider"].as_str())
+                .map(str::to_owned),
+        };
+        let thread = Self {
+            id: thread_id,
+            info,
+            deepseek,
+        };
+        if provider.is_some()
+            && (thread.info.provider.as_deref() != provider
+                || Some(thread.info.model.as_str()) != model)
+        {
+            thread.unsubscribe(client).await;
+            anyhow::bail!("Codex did not select the requested provider and model.");
+        }
+        Ok((thread, replacement))
+    }
+
+    // Use Codex's tool-free compaction operation on an isolated copy of just
+    // the older turns. A failed switch must never compact the live thread.
+    async fn summarize(&self, client: &mut Client, items: Vec<Value>) -> Result<String> {
+        let mut params = json!({
+            "ephemeral":true, "experimentalRawEvents":true,
+            "model":self.info.model, "modelProvider":self.info.provider,
+            "config":{"compact_prompt":"Summarize the prior conversation for another coding assistant. Preserve user goals, constraints, decisions, file paths, progress, tests and open questions. Use the user's language. Omit secrets and raw tool data. Do not perform the task. Keep it under 1500 words."}
+        });
+        if let Some(setup) = &self.deepseek {
+            setup.configure(&mut params);
+        }
+        let response = client.call("thread/start", params).await?;
+        let id = field(&response["thread"], "id")?;
+        let result = async {
+            let provider = response["modelProvider"]
+                .as_str()
+                .or_else(|| response["thread"]["modelProvider"].as_str());
+            ensure!(
+                provider == self.info.provider.as_deref() && response["model"] == self.info.model,
+                "Unexpected compaction provider or model"
+            );
+            client
+                .call("thread/inject_items", json!({"threadId":id, "items":items}))
+                .await?;
+            client
+                .call("thread/compact/start", json!({"threadId":id}))
+                .await?;
+            let mut capture = history::Capture::default();
+            tokio::time::timeout(std::time::Duration::from_secs(45), async {
+                loop {
+                    let event = client.next_for_thread(id).await?;
+                    let method = field(&event, "method")?;
+                    if let Some(text) = capture.observe(method, &event["params"]["item"]) {
+                        return Ok(text);
+                    }
+                    ensure!(
+                        method != "turn/completed" && method != "error",
+                        "No readable summary"
+                    );
+                }
+            })
+            .await?
+        }
+        .await;
+        let _ = client
+            .call("thread/unsubscribe", json!({"threadId":id}))
+            .await;
+        result
+    }
+
+    async fn unsubscribe(self, client: &mut Client) {
+        // Let Codex unload the unused ephemeral thread. Failure to clean up must
+        // not roll back a successful transfer or mask a replay error.
+        let _ = client
+            .call("thread/unsubscribe", json!({"threadId":self.id}))
+            .await;
     }
 }
 

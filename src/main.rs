@@ -3,6 +3,7 @@ use std::io::{self, IsTerminal, Read, Write};
 use anyhow::{Context, Result, ensure};
 use clap::Parser;
 
+mod credentials;
 mod diff;
 mod prompt;
 mod rpc;
@@ -61,12 +62,32 @@ async fn main() -> Result<()> {
             io::stdout().is_terminal(),
             "Chat requires a terminal. Provide a prompt or pipe one into standard input."
         );
-        return tui::run(Session::start(cwd, args.model, args.effort, true)).await;
+        return tui::run(|key| {
+            let (cwd, model, effort) = (cwd.clone(), args.model.clone(), args.effort.clone());
+            async move { Session::start(cwd, model, effort, true, key.as_ref()).await }
+        })
+        .await;
     }
 
     let prompt = read_prompt(&args.prompt, stdin.lock())?;
     let interactive = stdin.is_terminal() && io::stderr().is_terminal();
-    let mut session = Session::start(cwd, args.model, args.effort, interactive).await?;
+    let mut session = match Session::start(
+        cwd.clone(),
+        args.model.clone(),
+        args.effort.clone(),
+        interactive,
+        None,
+    )
+    .await
+    {
+        Err(err) if interactive && err.is::<session::MissingKey>() => {
+            eprint!("DeepSeek API Key (hidden, this run only) › ");
+            let text = credentials::Secret::new(tui::read_hidden_line()?);
+            let key = credentials::key(&text).context("DeepSeek sign-in cancelled.")?;
+            Session::start(cwd, args.model, args.effort, interactive, Some(&key)).await?
+        }
+        result => result?,
+    };
     let result = run_turn(&mut session, prompt, interactive).await;
     let shutdown = session.shutdown().await;
     let answer = result?;

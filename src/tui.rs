@@ -23,9 +23,10 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::{
     Session, Update,
+    credentials::{self, Secret},
     prompt::{Prompt, Reply},
     rpc::RequestId,
-    session::SessionInfo,
+    session::{MissingKey, Selection, SessionInfo},
 };
 
 mod command;
@@ -63,7 +64,50 @@ pub fn read_hidden_line() -> Result<String> {
     result
 }
 
-pub async fn run(start: impl Future<Output = Result<Session>>) -> Result<()> {
+// Keep secret input separate from chat drafts, history and debug-printable actions.
+async fn request_key(
+    terminal: &mut DefaultTerminal,
+    events: &mut (impl futures_util::Stream<Item = std::io::Result<Event>> + Unpin),
+) -> Result<Option<Secret>> {
+    let mut value = Secret::default();
+    loop {
+        terminal.draw(|frame| {
+            let area = frame.area().inner(Margin::new(1, 0));
+            let content = vec![
+                Line::from("DeepSeek API Key".bold()),
+                Line::from("Used only for this run. Enter to continue, Esc to cancel.".dark_gray()),
+                Line::from(format!("❯ {}", "•".repeat(value.chars().count().min(60))).cyan()),
+            ];
+            frame.render_widget(Paragraph::new(content).wrap(Wrap { trim: false }), area);
+        })?;
+        match events.next().await.context("Terminal input closed")?? {
+            Event::Paste(text) => value.push_str(Secret::new(text).trim()),
+            Event::Key(key) if key.kind != KeyEventKind::Release => {
+                let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+                match key.code {
+                    KeyCode::Esc => return Ok(None),
+                    KeyCode::Char('c' | 'd') if ctrl => return Ok(None),
+                    KeyCode::Char('u') if ctrl => value.clear(),
+                    KeyCode::Backspace => {
+                        value.pop();
+                    }
+                    KeyCode::Enter => {
+                        if let Some(key) = credentials::key(&value) {
+                            return Ok(Some(key));
+                        }
+                    }
+                    KeyCode::Char(c) if !ctrl && !c.is_control() => value.push(c),
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+pub async fn run<F: Future<Output = Result<Session>>>(
+    start: impl Fn(Option<Secret>) -> F,
+) -> Result<()> {
     let mut connected = None;
     let result = async {
         let mut terminal = ratatui::try_init()?;
@@ -83,9 +127,9 @@ pub async fn run(start: impl Future<Output = Result<Session>>) -> Result<()> {
     shutdown.context("Failed to close the Codex session")
 }
 
-async fn chat_loop(
+async fn chat_loop<F: Future<Output = Result<Session>>>(
     terminal: &mut DefaultTerminal,
-    start: impl Future<Output = Result<Session>>,
+    start: impl Fn(Option<Secret>) -> F,
     connected: &mut Option<Session>,
 ) -> Result<()> {
     // Mouse capture also reports every pointer movement. Only redraw for wheel input.
@@ -97,12 +141,18 @@ async fn chat_loop(
     });
     let mut chat = Chat::default();
     // Keep one startup future alive across redraws. Quitting drops it and its child process.
-    let mut start = std::pin::pin!(start);
+    let mut connecting = std::pin::pin!(start(None));
     let mut action = Action::None;
     let session = loop {
         terminal.draw(|frame| chat.draw_connecting(frame, &action))?;
         tokio::select! {
-            result = &mut start => break connected.insert(result?),
+            result = &mut connecting => match result {
+                Err(err) if err.is::<MissingKey>() => {
+                    let Some(key) = request_key(terminal, &mut events).await? else {return Ok(())};
+                    connecting.set(start(Some(key)));
+                }
+                result => break connected.insert(result?),
+            },
             event = events.next() => {
                 let event = event.context("Terminal input closed")??;
                 action = chat.connecting_input(event, action);
@@ -113,7 +163,7 @@ async fn chat_loop(
         }
     };
 
-    let mut changes = std::pin::pin!(crate::diff::watch(session.info.cwd.clone()));
+    let mut changes = std::pin::pin!(crate::diff::watch(session.info().cwd.clone()));
     loop {
         match action {
             Action::Quit => return Ok(()),
@@ -131,16 +181,41 @@ async fn chat_loop(
             },
             Action::ChooseModel => {
                 let models = session.models().await;
-                match models.and_then(|models| ModelPicker::new(models, &session.info)) {
+                match models.and_then(|models| ModelPicker::new(models, session.info())) {
                     Ok(picker) => chat.picker = Some(picker),
                     Err(error) => chat.error(error),
                 }
             }
-            Action::ApplyModel(model, effort) => {
-                if let Err(error) = session.set_model(model, effort).await {
-                    chat.error(error);
+            Action::ApplyModel(selection) => {
+                if session.will_summarize(&selection) {
+                    terminal.draw(|frame| {
+                        chat.draw(frame, session.info());
+                        if let Some([_, footer]) = Chat::chat_area(frame) {
+                            frame.render_widget(ratatui::widgets::Clear, footer);
+                            frame.render_widget(
+                                "● Summarizing older turns before switching…".cyan(),
+                                footer,
+                            );
+                        }
+                    })?;
+                }
+                let result = session.set_model(selection.clone(), None).await;
+                match result {
+                    Err(error) if error.is::<MissingKey>() => {
+                        if let Some(key) = request_key(terminal, &mut events).await?
+                            && let Err(error) = session.set_model(selection, Some(&key)).await
+                        {
+                            chat.error(error);
+                        }
+                    }
+                    Err(error) => chat.error(error),
+                    Ok(()) => {}
                 }
             }
+            Action::New => match session.new_chat().await {
+                Ok(()) => chat.reset_conversation(),
+                Err(error) => chat.error(error),
+            },
             Action::Respond(id, response) => {
                 if let Err(error) = session.respond(id, response).await {
                     chat.error(error);
@@ -148,7 +223,7 @@ async fn chat_loop(
             }
             Action::None => {}
         }
-        terminal.draw(|frame| chat.draw(frame, &session.info))?;
+        terminal.draw(|frame| chat.draw(frame, session.info()))?;
         action = tokio::select! {
             event = events.next() => chat.handle(event.context("Terminal input closed")??),
             Some(result) = changes.next() => {
@@ -231,7 +306,8 @@ enum Action {
     None,
     Send,
     ChooseModel,
-    ApplyModel(String, Option<String>),
+    New,
+    ApplyModel(Selection),
     Respond(RequestId, Reply),
     Cancel,
     Quit,
@@ -272,6 +348,7 @@ impl Chat {
         };
         self.draw_input(frame, body, 1);
         let status = match queued {
+            Action::New => "● new chat queued · Esc cancel · connecting…",
             Action::Send => "● message queued · Esc cancel · connecting…",
             Action::ChooseModel => "● model picker queued · Esc cancel · connecting…",
             _ => "○ connecting…",
@@ -322,15 +399,12 @@ impl Chat {
                 let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
                 match key.code {
                     KeyCode::Char('c' | 'd') if ctrl => return Action::Quit,
-                    code if let Some(picker) = &mut self.picker => match code {
-                        KeyCode::Esc => self.picker = None,
-                        KeyCode::Enter => {
-                            let action = picker.selection();
+                    code if let Some(picker) = &mut self.picker => {
+                        if let Some(action) = picker.handle(code) {
                             self.picker = None;
                             return action;
                         }
-                        _ => picker.navigate(code),
-                    },
+                    }
                     KeyCode::Tab | KeyCode::BackTab => self.diff.toggle_focus(),
                     code if self.diff.focused => self.diff.handle(code),
                     KeyCode::Char('p') if ctrl && self.turn_id.is_none() => {
@@ -344,11 +418,13 @@ impl Chat {
                     KeyCode::Enter
                         if self.turn_id.is_none() && !self.draft.text.trim().is_empty() =>
                     {
-                        if matches!(self.draft.text.trim(), "/model" | "/effort") {
-                            self.draft = Draft::default();
-                            return Action::ChooseModel;
-                        }
-                        return Action::Send;
+                        let command = match self.draft.text.trim() {
+                            "/model" | "/effort" => Action::ChooseModel,
+                            "/new" => Action::New,
+                            _ => return Action::Send,
+                        };
+                        self.draft = Draft::default();
+                        return command;
                     }
                     _ => self.draft.edit(key),
                 }
@@ -356,6 +432,13 @@ impl Chat {
             _ => {}
         }
         Action::None
+    }
+
+    fn reset_conversation(&mut self) {
+        *self = Chat {
+            diff: mem::take(&mut self.diff),
+            ..Default::default()
+        };
     }
 
     fn reset_reply(&mut self) {
@@ -978,7 +1061,7 @@ mod tests {
     }
 
     fn model_picker() -> ModelPicker {
-        let models = serde_json::from_value(serde_json::json!([
+        let mut models: Vec<crate::session::Model> = serde_json::from_value(serde_json::json!([
             {"model":"fixed"},
             {"model":"gpt-5.5","defaultReasoningEffort":"low","supportedReasoningEfforts":[
                 {"reasoningEffort":"low"}, {"reasoningEffort":"high","description":"More reasoning"}
@@ -990,6 +1073,9 @@ mod tests {
         .unwrap();
         let mut info = session_info();
         info.effort = Some("high".into());
+        for model in &mut models {
+            model.provider = info.provider.clone();
+        }
         ModelPicker::new(models, &info).unwrap()
     }
 
@@ -1008,12 +1094,56 @@ mod tests {
         chat.handle(Event::Paste("ignore".into()));
         assert_eq!(
             chat.handle(key(KeyCode::Enter)),
-            Action::ApplyModel("other".into(), Some("low".into()))
+            Action::ApplyModel(Selection {
+                provider: Some("openai".into()),
+                model: "other".into(),
+                effort: Some("low".into())
+            })
         );
         assert!(chat.picker.is_none() && chat.messages.is_empty());
         assert_eq!(chat.draft.text, "draft");
         chat.started("busy".into());
         assert_eq!(chat.handle(shortcut), Action::None);
+    }
+
+    #[test]
+    fn provider_switch_shares_by_default_and_preserves_the_draft() {
+        let mut chat = Chat::default();
+        chat.draft.insert("unsent");
+        let mut models: Vec<crate::session::Model> = serde_json::from_value(serde_json::json!([
+            {"model":"gpt-5.5"}, {"model":"gpt-5.5"}
+        ]))
+        .unwrap();
+        models[0].provider = Some("deepseek".into());
+        models[1].provider = Some("openai".into());
+        chat.picker = Some(ModelPicker::new(models, &session_info()).unwrap());
+        assert_eq!(render(&mut chat, 80, 16).join("\n").matches('✓').count(), 1);
+        chat.handle(key(KeyCode::Up));
+        assert_eq!(
+            chat.handle(key(KeyCode::Enter)),
+            Action::ApplyModel(Selection {
+                provider: Some("deepseek".into()),
+                model: "gpt-5.5".into(),
+                effort: None
+            })
+        );
+        assert!(chat.picker.is_none());
+        assert_eq!(chat.draft.text, "unsent");
+    }
+
+    #[test]
+    fn new_is_idle_only_and_clears_the_chat_view() {
+        let mut chat = Chat::default();
+        chat.draft.insert("old");
+        chat.started("busy".into());
+        chat.draft.insert("/new");
+        assert_eq!(chat.handle(key(KeyCode::Enter)), Action::None);
+        chat.update(Update::Finished(Ok("old answer".into())));
+        assert_eq!(chat.handle(key(KeyCode::Enter)), Action::New);
+        chat.reset_conversation();
+        assert!(chat.messages.is_empty() && chat.draft.text.is_empty());
+        chat.draft.insert("/new task");
+        assert_eq!(chat.handle(key(KeyCode::Enter)), Action::Send);
     }
 
     #[test]

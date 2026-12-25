@@ -25,6 +25,8 @@ pub enum RequestId {
 
 pub struct Client {
     child: Child,
+    pub interactive: bool,
+    pub key_override: Option<String>,
     input: ChildStdin,
     output: Lines<BufReader<ChildStdout>>,
     diagnostics: Option<JoinHandle<String>>,
@@ -57,16 +59,44 @@ fn codex_path() -> PathBuf {
 
 impl Client {
     pub async fn start(cwd: &Path, interactive: bool) -> Result<Self> {
-        let executable = codex_path();
-        let mut command = Command::new(&executable);
-        command.args(["app-server", "--listen", "stdio://"]);
         let api_key = std::env::var("CODEX_API_KEY")
             .ok()
             .filter(|s| !s.trim().is_empty());
+        Self::launch(codex_path(), cwd, interactive, api_key, None).await
+    }
+
+    // A running process cannot inherit a newly found or typed credential. Start
+    // a candidate server and keep the current one alive until replay succeeds.
+    pub async fn with_key(&self, cwd: &Path, name: &str, value: &str) -> Result<Self> {
+        let api_key = std::env::var("CODEX_API_KEY")
+            .ok()
+            .filter(|s| !s.trim().is_empty());
+        Self::launch(
+            codex_path(),
+            cwd,
+            self.interactive,
+            api_key,
+            Some((name, value)),
+        )
+        .await
+    }
+
+    pub async fn launch(
+        executable: PathBuf,
+        cwd: &Path,
+        interactive: bool,
+        api_key: Option<String>,
+        credential: Option<(&str, &str)>,
+    ) -> Result<Self> {
+        let mut command = Command::new(&executable);
+        command.args(["app-server", "--listen", "stdio://"]);
         if api_key.is_some() {
             // The standalone server doesn't enable env-key login. Never put the key in argv.
             command.args(["-c", r#"cli_auth_credentials_store="ephemeral""#]);
             command.env_remove("CODEX_API_KEY");
+        }
+        if let Some((_, value)) = credential {
+            command.env(crate::credentials::OVERRIDE, value);
         }
         let mut child = command
             .current_dir(cwd)
@@ -94,6 +124,8 @@ impl Client {
                 .replace(char::is_control, " ")
         });
         let mut client = Self {
+            interactive,
+            key_override: credential.map(|(name, _)| name.to_owned()),
             input: child.stdin.take().unwrap(),
             output: BufReader::new(child.stdout.take().unwrap()).lines(),
             child,
@@ -190,6 +222,22 @@ impl Client {
         })
         .await
         .with_context(|| format!("Timed out waiting for Codex {method}"))?
+    }
+
+    // Preserve other threads' notifications and requests while a temporary
+    // compaction thread completes. Only the line read is cancelled on timeout.
+    pub async fn next_for_thread(&mut self, id: &str) -> Result<Value> {
+        let belongs = |e: &Value| e["params"]["threadId"] == id && e.get("id").is_none();
+        if let Some(i) = self.events.iter().position(belongs) {
+            return Ok(self.events.remove(i).unwrap());
+        }
+        loop {
+            let event = self.read().await?;
+            if belongs(&event) {
+                return Ok(event);
+            }
+            self.events.push_back(event);
+        }
     }
 
     pub async fn next_event(&mut self) -> Result<Value> {
