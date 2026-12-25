@@ -1656,7 +1656,7 @@ mod tests {
         let expanded = render(&mut chat, 100, 24);
         assert!(expanded[1].contains("R old.rs → new.rs"));
         assert!(expanded[2].contains("- before") && expanded[3].contains("+ after"));
-        let wide = render(&mut chat, 120, 24);
+        let wide = render(&mut chat, 179, 24);
         assert!(wide[2].contains("HEAD") && wide[2].contains("Current"));
         assert!(wide[3].contains("- before") && wide[3].contains("+ after"));
         chat.handle(key(KeyCode::Enter));
@@ -1742,7 +1742,7 @@ mod tests {
         refresh(&mut chat, &mut stream).await;
 
         chat.handle(key(KeyCode::Tab));
-        for (width, split) in [(80, false), (120, true)] {
+        for (width, split) in [(80, false), (179, true)] {
             chat.handle(key(KeyCode::Right));
             let preview = render(&mut chat, width, 24);
             chat.handle(key(KeyCode::Char('a')));
@@ -1800,7 +1800,7 @@ mod tests {
         std::fs::write(root.join("a"), format!("{new}\n")).unwrap();
         std::fs::write(
             root.join("b"),
-            "replacement text that still needs horizontal scrolling in a wide pane\n",
+            "replacement text that is longer than eighty columns and still needs scrolling in a wide pane\n",
         )
         .unwrap();
         std::fs::remove_file(root.join("c")).unwrap();
@@ -1825,7 +1825,7 @@ mod tests {
         chat.handle(key(KeyCode::Down));
         let selected = render(&mut chat, 80, 30);
         chat.handle(key(KeyCode::Enter));
-        let narrow = render(&mut chat, 80, 30);
+        let narrow = render(&mut chat, 120, 30);
         assert!(narrow[header + 1].contains("❯ M b"));
         assert!(narrow[header + 2].contains("- original"));
         assert!(
@@ -1833,16 +1833,16 @@ mod tests {
                 && narrow[header + 3].contains("wide pane")
         );
         assert!(!narrow[keys].contains("pan"));
-        let screen = render(&mut chat, 120, 30);
+        let screen = render(&mut chat, 179, 30);
         assert!(screen[header + 2].contains("HEAD") && screen[header + 2].contains("Current"));
         assert!(
             screen[header + 3].contains("original") && screen[header + 3].contains("replacement")
         );
         assert!(screen[keys].contains("←→ pan"));
         chat.handle(key(KeyCode::Right));
-        let panned = render(&mut chat, 120, 30);
+        let panned = render(&mut chat, 179, 30);
         assert_ne!(panned[header + 3], screen[header + 3]);
-        assert_eq!(render(&mut chat, 80, 30), narrow);
+        assert_eq!(render(&mut chat, 120, 30), narrow);
         chat.handle(key(KeyCode::Enter));
         assert_eq!(render(&mut chat, 80, 30), selected);
         chat.handle(key(KeyCode::Down));
@@ -1876,7 +1876,11 @@ mod tests {
         refresh(&mut chat, &mut stream).await;
         chat.handle(key(KeyCode::Tab));
         chat.handle(key(KeyCode::Right));
-        for (width, height) in [(120, 18), (115, 24), (180, 24)] {
+        // At 180 columns the chat moves alongside the diff, narrowing its pane.
+        let alongside = render(&mut chat, 180, 24);
+        assert!(alongside[2].contains("- before"));
+        assert!(alongside[3].contains("+ after"));
+        for (width, height) in [(179, 18), (179, 24), (280, 24)] {
             let screen = render(&mut chat, width, height);
             assert!(screen.iter().any(|s| s.contains("keep typing")));
             assert!(

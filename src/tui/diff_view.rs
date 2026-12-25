@@ -17,7 +17,7 @@ use super::plain_text;
 use crate::diff::{Compact, FileDiff, FileStatus, Report, Row};
 
 const GUTTER: u16 = 8;
-const MIN_CODE_WIDTH: u16 = 48;
+const MIN_CODE_WIDTH: u16 = 80;
 const BOTH_LINE_NUMBERS: u16 = 56;
 const MAX_ALIGNED_PATH: usize = 48;
 const DIFF_TITLE: &str = " Git diff";
@@ -1354,8 +1354,8 @@ mod tests {
         view.update(Ok(changes));
         view.toggle_focus();
         view.handle(KeyCode::Enter);
-        assert_eq!(view.preferred_height(112), 13);
-        let narrow = render_at_width(&mut view, 112, 9);
+        assert_eq!(view.preferred_height(176), 13);
+        let narrow = render_at_width(&mut view, 176, 9);
         assert!(narrow[0].contains("unified"));
         for (row, content) in narrow[2..7]
             .iter()
@@ -1366,14 +1366,14 @@ mod tests {
         for _ in 0..4 {
             view.handle(KeyCode::Down);
         }
-        assert!(render_at_width(&mut view, 112, 8)[2].contains("old-3"));
-        assert_eq!(view.preferred_height(113), 12);
-        let wide = render_at_width(&mut view, 113, 8);
+        assert!(render_at_width(&mut view, 176, 8)[2].contains("old-3"));
+        assert_eq!(view.preferred_height(177), 12);
+        let wide = render_at_width(&mut view, 177, 8);
         assert!(wide[2].contains("HEAD") && wide[2].contains("Current"));
         assert_eq!(wide[3].matches("old-3").count(), 2);
-        assert!(render_at_width(&mut view, 112, 8)[2].contains("old-3"));
+        assert!(render_at_width(&mut view, 176, 8)[2].contains("old-3"));
         view.handle(KeyCode::End);
-        assert!(render_at_width(&mut view, 112, 8)[6].contains("old-8"));
+        assert!(render_at_width(&mut view, 176, 8)[6].contains("old-8"));
     }
 
     #[test]

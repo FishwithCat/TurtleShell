@@ -58,7 +58,7 @@ At 180 columns or wider, the diff sits to the right of chat. On smaller terminal
 
 - **Added** files (green `A`) wrap long lines to fit the pane. Line numbers appear once per source line. A new empty file shows `Empty file` until you save content.
 - **Deleted** files (red `U`) use the full diff width and mark each removed line with a red `-`.
-- **Modified** files (yellow `M`) show **HEAD** and **Current** side by side when each column has room for at least 48 characters of code. Narrower panes show one unified diff with wrapped lines. Green `+` marks additions and red `-` marks removals.
+- **Modified** files (yellow `M`) show **HEAD** and **Current** side by side when each side has at least 80 terminal columns available for code. Narrower panes show one unified diff with wrapped lines. Green `+` marks additions and red `-` marks removals.
 - **Renamed** files (cyan `R`) show `old path → new path`. A pure rename stays on one line. Enter and Right open a comparison only when the content changed. TurtleShell uses Git’s rename detection and also pairs unstaged deletions with byte-identical untracked files. An unstaged move with edits can appear as a deletion and an addition until Git recognizes the rename.
 
 The diff opens as a list of changed files. Each file starts collapsed and shows its status and line counts. Added text appears in green, removed text in red, and unchanged text in the terminal’s default color. All lines keep the terminal’s background.
