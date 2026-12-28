@@ -46,6 +46,8 @@ pub enum Update {
 pub enum Activity {
     Command(String),
     Tool(String),
+    File(&'static str, String),
+    GeneratedImage(String),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -64,22 +66,9 @@ fn activity(item: &Value, completed: bool) -> Option<Update> {
         Some(text) => format!("{name} · {text}"),
         None => name.to_owned(),
     };
-    // Keep raw arguments, command output and tool results out of the transcript.
-    let activity = match kind {
-        "commandExecution" => {
-            Activity::Command(item["command"].as_str().unwrap_or("Shell command").into())
-        }
-        "mcpToolCall" => Activity::Tool(match (item["server"].as_str(), item["tool"].as_str()) {
-            (Some(server), Some(tool)) => format!("{server}.{tool}"),
-            _ => "MCP tool".into(),
-        }),
-        "dynamicToolCall" => Activity::Tool(detail("Tool", &item["tool"])),
-        "collabAgentToolCall" => Activity::Tool(detail("Agent", &item["tool"])),
-        "webSearch" => Activity::Tool(detail("Web search", &item["query"])),
-        "fileChange" => Activity::Tool(detail("Edit files", &item["changes"][0]["path"])),
-        "imageView" => Activity::Tool(detail("View image", &item["path"])),
-        "imageGeneration" => Activity::Tool("Generate image".into()),
-        _ => return None,
+    let file = |name: &'static str, value: &Value| match value.as_str().filter(|s| !s.is_empty()) {
+        Some(path) => Activity::File(name, path.into()),
+        None => Activity::Tool(name.into()),
     };
     let state = if !completed {
         ActivityState::Running
@@ -96,6 +85,28 @@ fn activity(item: &Value, completed: bool) -> Option<Update> {
             _ if item["success"] == false || !item["failure"].is_null() => ActivityState::Failed,
             _ => ActivityState::Completed,
         }
+    };
+    // Keep raw arguments, command output and tool results out of the transcript.
+    let activity = match kind {
+        "commandExecution" => {
+            Activity::Command(item["command"].as_str().unwrap_or("Shell command").into())
+        }
+        "mcpToolCall" => Activity::Tool(match (item["server"].as_str(), item["tool"].as_str()) {
+            (Some(server), Some(tool)) => format!("{server}.{tool}"),
+            _ => "MCP tool".into(),
+        }),
+        "dynamicToolCall" => Activity::Tool(detail("Tool", &item["tool"])),
+        "collabAgentToolCall" => Activity::Tool(detail("Agent", &item["tool"])),
+        "webSearch" => Activity::Tool(detail("Web search", &item["query"])),
+        "fileChange" => file("Edit files", &item["changes"][0]["path"]),
+        "imageView" => file("View image", &item["path"]),
+        "imageGeneration" => match item["savedPath"].as_str() {
+            Some(path) if state == ActivityState::Completed && !path.is_empty() => {
+                Activity::GeneratedImage(path.into())
+            }
+            _ => Activity::Tool("Generate image".into()),
+        },
+        _ => return None,
     };
     Some(Update::Activity {
         item_id: item["id"].as_str()?.into(),
@@ -571,7 +582,17 @@ impl Session {
                         }));
                     }
                 }
-                Ok(activity(item, completed))
+                let update = activity(item, completed);
+                // An image-only turn may have no agent message. A later text answer wins.
+                if let Some(Update::Activity {
+                    activity: Activity::GeneratedImage(path),
+                    state: ActivityState::Completed,
+                    ..
+                }) = &update
+                {
+                    self.answer.get_or_insert_with(|| path.clone());
+                }
+                Ok(update)
             }
             "error" if current(&p["turnId"]) => {
                 let message = field(&p["error"], "message")?.to_owned();

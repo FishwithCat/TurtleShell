@@ -34,7 +34,7 @@ fn read_text(input: impl Read) -> Content {
 }
 
 pub struct Report {
-    pub in_repo: bool,
+    pub root: Option<PathBuf>,
     pub files: Vec<Arc<FileDiff>>,
 }
 
@@ -446,7 +446,7 @@ impl Watcher {
         self.initialized = true;
         let Some(root) = &self.root else {
             return Ok(first.then(|| Report {
-                in_repo: false,
+                root: None,
                 files: Vec::new(),
             }));
         };
@@ -464,7 +464,7 @@ impl Watcher {
             *self = Self::default();
             self.initialized = true;
             return Ok(Some(Report {
-                in_repo: false,
+                root: None,
                 files: Vec::new(),
             }));
         }
@@ -498,7 +498,7 @@ impl Watcher {
             .collect();
         self.previous = raw;
         Ok(Some(Report {
-            in_repo: true,
+            root: Some(root.clone()),
             files: self.files.values().cloned().collect(),
         }))
     }

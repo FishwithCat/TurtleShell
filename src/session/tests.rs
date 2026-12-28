@@ -486,3 +486,51 @@ echo '{"id":4,"result":{}}'
     session.shutdown().await.unwrap();
     assert_eq!(requests(&dir)[4]["method"], "thread/unsubscribe");
 }
+
+#[tokio::test]
+async fn generated_image_uses_only_completed_saved_path_and_can_finish_without_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut session = connect(&dir, "").await;
+    session.history.begin("draw".into());
+    let mut event =
+        |method, params: Value| session.notification(method, &params, Some("1")).unwrap();
+    let mut image = json!({"threadId":"a","turnId":"1","item":{
+        "type":"imageGeneration","id":"img","status":"completed",
+        "savedPath":"/tmp/out.png","result":"private bytes","revisedPrompt":"private prompt"
+    }});
+    assert!(matches!(
+        event("item/started", image.clone()),
+        Some(Update::Activity {
+            activity: Activity::Tool(_),
+            state: ActivityState::Running,
+            ..
+        })
+    ));
+    let mut failed = image.clone();
+    failed["item"]["failure"] = json!({"message":"error"});
+    assert!(matches!(
+        event("item/completed", failed),
+        Some(Update::Activity {
+            activity: Activity::Tool(_),
+            state: ActivityState::Failed,
+            ..
+        })
+    ));
+    assert!(
+        matches!(event("item/completed", image.clone()), Some(Update::Activity {
+        activity: Activity::GeneratedImage(path), state: ActivityState::Completed, ..
+    }) if path == "/tmp/out.png")
+    );
+    image["item"]["savedPath"] = Value::Null;
+    assert!(
+        matches!(event("item/completed", image), Some(Update::Activity {
+        activity: Activity::Tool(label), ..
+    }) if label == "Generate image")
+    );
+    assert!(
+        matches!(event("turn/completed", json!({"threadId":"a","turn":{"id":"1","status":"completed"}})),
+        Some(Update::Finished(Ok(answer))) if answer == "/tmp/out.png")
+    );
+    assert!(!format!("{:?}", session.history.items()).contains("private"));
+    session.shutdown().await.unwrap();
+}

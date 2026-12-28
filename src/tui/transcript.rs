@@ -6,7 +6,7 @@ use ratatui::{
     text::{Line, Span},
 };
 
-use super::{Role, T, command, history::HistoryLine, markdown, plain_text};
+use super::{Role, T, command, history::HistoryLine, markdown, paths, plain_text};
 use crate::session::{Activity, ActivityState};
 
 enum Entry {
@@ -68,7 +68,9 @@ impl Transcript {
 
     pub fn activity(&mut self, id: String, activity: Activity, state: ActivityState) {
         if let Some(&index) = self.items.get(&id) {
-            if let Entry::Call {
+            if let Activity::GeneratedImage(path) = activity {
+                self.entries[index] = Entry::Text(Role::File(""), path);
+            } else if let Entry::Call {
                 state: previous, ..
             } = &mut self.entries[index]
             {
@@ -76,11 +78,13 @@ impl Transcript {
             }
             return;
         }
+        self.items.insert(id, self.entries.len());
         let (role, lines) = match activity {
             Activity::Command(command) => (Role::Command, command::running_lines(&command)),
             Activity::Tool(label) => (Role::Tool, vec![label]),
+            Activity::File(label, path) => (Role::File(label), vec![path]),
+            Activity::GeneratedImage(path) => return self.push(Role::File(""), path),
         };
-        self.items.insert(id, self.entries.len());
         self.entries.push(Entry::Call { role, lines, state });
     }
 
@@ -107,6 +111,14 @@ impl Transcript {
         let mut append = |role, text: &'a str, separate: bool, state: Option<ActivityState>| {
             let lines = if matches!(role, Role::Agent | Role::Streaming) {
                 markdown::lines(text)
+            } else if let Role::File(label) = role {
+                let mut line = Line::default();
+                if !label.is_empty() {
+                    line.push_span(label);
+                    line.push_span(" · ");
+                }
+                line.push_span(paths::span(text));
+                vec![line]
             } else {
                 text.lines().map(|s| Line::from(plain_text(s))).collect()
             };

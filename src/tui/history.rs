@@ -1,21 +1,30 @@
 //! Chat selection uses absolute (wrapped row, column) positions. Rendering and
 //! copying share the same grapheme boundaries, including across scrolls.
-use std::io::{self, Write};
-use std::process::{Command, Stdio};
+use std::{
+    io::{self, Write},
+    ops::Range,
+    path::Path,
+    process::{Command, Stdio},
+    sync::Arc,
+};
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use crossterm::event::{MouseButton, MouseEventKind};
 use ratatui::{
     Frame,
     layout::{Position, Rect},
-    style::{Style, Stylize},
+    style::{Modifier, Style, Stylize},
     text::{Line, Span},
 };
 use unicode_width::UnicodeWidthStr;
 
-use super::{Action, Role, T};
+use super::{Action, Role, T, paths};
 
 type Point = (u16, u16);
+
+pub(super) fn remote() -> bool {
+    std::env::var_os("SSH_CONNECTION").is_some() || std::env::var_os("SSH_TTY").is_some()
+}
 
 #[derive(Default)]
 pub(super) struct Selection {
@@ -25,9 +34,17 @@ pub(super) struct Selection {
     range: Option<(Point, Point)>,
     text: String,
     copy_pending: bool,
+    targets: Vec<(Rect, Arc<Path>)>,
 }
 
 impl Selection {
+    pub fn target(&self, pointer: Position) -> Option<&Path> {
+        self.targets
+            .iter()
+            .find(|(area, _)| area.contains(pointer))
+            .map(|(_, path)| path.as_ref())
+    }
+
     pub fn mouse(&mut self, kind: MouseEventKind, pointer: Position, scroll: u16) {
         if self.area.is_empty() {
             return;
@@ -123,6 +140,7 @@ impl Selection {
             self.clear();
         }
         self.text.clear();
+        self.targets.clear();
         let range = self.range;
         let mut row = 0u16;
         for line in lines {
@@ -138,6 +156,7 @@ impl Selection {
                 .styled_graphemes(line.style)
                 .enumerate()
                 .peekable();
+            let mut links = line.links.iter().peekable();
             for y in start..row {
                 let screen = y
                     .checked_sub(scroll)
@@ -166,6 +185,11 @@ impl Selection {
                 while let Some((index, g)) = symbols.next_if(|(i, _)| *i < end) {
                     let width = g.symbol.width() as u16;
                     let next = x.saturating_add(width);
+                    while links.next_if(|(range, _)| range.end <= index).is_some() {}
+                    let target = links
+                        .peek()
+                        .copied()
+                        .filter(|(range, _)| range.contains(&index));
                     let highlight = line.copyable.contains(&index)
                         && range.is_some_and(|(a, b)| (y, next) > a && (y, x) < b);
                     if highlight {
@@ -175,6 +199,18 @@ impl Selection {
                         && width > 0
                         && next <= area.width
                     {
+                        if let Some((_, path)) = target {
+                            let rect = Rect::new(area.x + x, screen, width, 1);
+                            if let Some((prev, last)) = self.targets.last_mut()
+                                && prev.y == screen
+                                && prev.right() == rect.x
+                                && Arc::ptr_eq(last, path)
+                            {
+                                prev.width += width;
+                            } else {
+                                self.targets.push((rect, path.clone()));
+                            }
+                        }
                         frame.buffer_mut()[(area.x + x, screen)]
                             .set_symbol(g.symbol)
                             .set_style(if highlight {
@@ -207,9 +243,10 @@ impl Selection {
 #[derive(Default)]
 pub(super) struct HistoryLine<'a> {
     text: Line<'a>,
+    links: Vec<(Range<usize>, Arc<Path>)>,
     style: Style,
     icon: Option<Span<'static>>,
-    copyable: std::ops::Range<usize>,
+    copyable: Range<usize>,
     breaks: Vec<usize>,
 }
 
@@ -222,6 +259,29 @@ impl<'a> HistoryLine<'a> {
         suffix: Option<Span<'static>>,
     ) -> Self {
         let style = text.style.bg.map_or(role.style(), |color| T.panel(color));
+        let mut links = Vec::new();
+        // Only explicit file spans in completed replies and file activities
+        // participate in hit testing. Use the same grapheme indices as wrapping.
+        let linked = |span: &Span<'_>| span.style.add_modifier.contains(Modifier::UNDERLINED);
+        if matches!(role, Role::Streaming) {
+            for span in &mut text.spans {
+                span.style.add_modifier.remove(Modifier::UNDERLINED);
+            }
+        } else if matches!(role, Role::Agent | Role::File(_)) && text.spans.iter().any(linked) {
+            let mut start = 0;
+            for span in &text.spans {
+                let end = start + span.styled_graphemes(style).count();
+                if linked(span) {
+                    let path = if matches!(role, Role::Agent) {
+                        paths::location(&span.content)
+                    } else {
+                        &span.content
+                    };
+                    links.push((start..end, Arc::from(Path::new(path))));
+                }
+                start = end;
+            }
+        }
         // The vertical rule at the start of a fenced code line is decoration.
         let prefix = if text.style.bg.is_some() { 2 } else { 0 };
         // A copied shell command should be usable without stripping its status.
@@ -261,6 +321,7 @@ impl<'a> HistoryLine<'a> {
         }
         Self {
             text,
+            links,
             style,
             icon: first.then(|| role.icon()),
             copyable: prefix..end,
@@ -278,8 +339,7 @@ pub(super) fn copy(text: &str) -> io::Result<()> {
         return Ok(());
     }
     // On SSH the clipboard belongs to the client terminal, not the host.
-    let remote = std::env::var_os("SSH_CONNECTION").is_some();
-    if !remote && cfg!(target_os = "macos") {
+    if !remote() && cfg!(target_os = "macos") {
         let mut child = Command::new("/usr/bin/pbcopy")
             .stdin(Stdio::piped())
             .spawn()?;

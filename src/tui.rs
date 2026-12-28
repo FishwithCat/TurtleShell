@@ -37,6 +37,7 @@ mod history;
 mod image_paste;
 mod markdown;
 mod model_picker;
+mod paths;
 mod picker;
 mod slash;
 mod theme;
@@ -192,10 +193,15 @@ async fn chat_loop<F: Future<Output = Result<Session>>>(
     };
 
     chat.busy_since = None;
+    let mut reveal_tasks = tokio::task::JoinSet::new();
     let mut changes = std::pin::pin!(crate::diff::watch(session.info().cwd.clone()));
     loop {
         match action {
             Action::Quit => return Ok(()),
+            Action::Reveal(path) => {
+                let cwd = session.info().cwd.clone();
+                reveal_tasks.spawn_blocking(move || paths::reveal(&cwd, path));
+            }
             Action::Copy(text) => {
                 if let Err(error) = history::copy(&text) {
                     chat.selection.clear();
@@ -291,6 +297,12 @@ async fn chat_loop<F: Future<Output = Result<Session>>>(
                 break copy;
             }
             tokio::select! {
+                Some(result) = reveal_tasks.join_next(), if !reveal_tasks.is_empty() => {
+                    if let Err(error) = result.map_err(anyhow::Error::from).and_then(|r| r) {
+                        chat.error(anyhow::anyhow!("{error:#}"));
+                    }
+                    break Action::None;
+                }
                 event = events.next() => break chat.handle(event.context("Terminal input closed")??),
                 _ = tokio::time::sleep(TICK), if chat.turn_id.is_some() && chat.prompts.is_empty() => {
                     snapshot.get_or_insert_with(|| drawn.buffer.clone());
@@ -333,6 +345,7 @@ const STOPPING: &str = "Stopping…";
 enum Role {
     User,
     Agent,
+    File(&'static str),
     Streaming,
     Tool,
     Status,
@@ -345,7 +358,7 @@ impl Role {
         match self {
             Self::User => "❯".fg(T.accent).bold(),
             Self::Agent | Self::Streaming => "●".fg(T.success),
-            Self::Tool => "◆".fg(T.accent),
+            Self::Tool | Self::File(_) => "◆".fg(T.accent),
             Self::Status => "●".fg(T.muted),
             Self::Command => "$".fg(T.muted).bold(),
             Self::Error => "!".fg(T.error).bold(),
@@ -354,7 +367,7 @@ impl Role {
 
     fn style(self) -> Style {
         match self {
-            Self::User | Self::Agent | Self::Streaming => Style::new(),
+            Self::User | Self::Agent | Self::Streaming | Self::File(_) => Style::new(),
             Self::Tool | Self::Command | Self::Status => Style::new().fg(T.muted),
             Self::Error => Style::new().fg(T.error),
         }
@@ -377,6 +390,7 @@ struct Chat {
     read_height: u16,
     history_width: u16,
     selection: history::Selection,
+    pressed_path: Option<(Position, PathBuf)>,
     status: String,
     scroll: u16,
     bottom: u16,
@@ -386,6 +400,7 @@ struct Chat {
 #[derive(Debug, PartialEq)]
 enum Action {
     Copy(String),
+    Reveal(PathBuf),
     PasteImage,
     None,
     Send,
@@ -482,7 +497,17 @@ impl Chat {
         }
     }
 
+    fn path_at(&self, pointer: Position) -> Option<PathBuf> {
+        if self.diff_area.contains(pointer) {
+            self.diff.path_at(pointer)
+        } else {
+            self.selection.target(pointer).map(Path::to_owned)
+        }
+    }
+
     fn handle(&mut self, event: Event) -> Action {
+        // A drag, scroll, keypress or resize cancels a pending click.
+        let pressed = self.pressed_path.take();
         if let Event::Mouse(mouse) = event
             && let Some(code) = wheel_key(mouse.kind)
         {
@@ -508,11 +533,18 @@ impl Chat {
                 {
                     return Action::Copy(self.selection.take());
                 }
-                self.selection.mouse(
-                    mouse.kind,
-                    Position::new(mouse.column, mouse.row),
-                    self.scroll,
-                );
+                let point = Position::new(mouse.column, mouse.row);
+                self.selection.mouse(mouse.kind, point, self.scroll);
+                if mouse.kind == MouseEventKind::Down(MouseButton::Left) {
+                    self.pressed_path = self.path_at(point).map(|path| (point, path));
+                } else if mouse.kind == MouseEventKind::Up(MouseButton::Left)
+                    && let Some((start, path)) = pressed
+                    && start == point
+                    && self.path_at(point).as_ref() == Some(&path)
+                    && !self.selection.selected()
+                {
+                    return Action::Reveal(path);
+                }
             }
             Event::Resize(_, _) => self.selection.clear(),
             Event::Paste(text) if !self.diff.focused && self.picker.is_none() => {
@@ -1504,6 +1536,116 @@ mod tests {
         })
     }
 
+    fn click(chat: &mut Chat, x: u16, y: u16) -> Action {
+        use MouseButton::Left;
+        assert_eq!(
+            chat.handle(mouse(MouseEventKind::Down(Left), x, y)),
+            Action::None
+        );
+        chat.handle(mouse(MouseEventKind::Up(Left), x, y))
+    }
+
+    #[test]
+    fn generated_image_replaces_in_place_and_keeps_drag_copy_literal() {
+        let mut chat = Chat::default();
+        let path = "images/设计 draft.png";
+        chat.messages.activity(
+            "img".into(),
+            Activity::Tool("Generate image".into()),
+            ActivityState::Running,
+        );
+        chat.messages.push(Role::Agent, "another message".into());
+        chat.messages.activity(
+            "img".into(),
+            Activity::GeneratedImage(path.into()),
+            ActivityState::Completed,
+        );
+        chat.messages.finish();
+        let rows = render(&mut chat, 64, 12);
+        assert!(!rows[0].contains("[Open]"));
+        assert!(rows[2].contains("another message"));
+        assert!(!rows.join("").contains("Generate image"));
+        assert_eq!(click(&mut chat, 11, 0), Action::Reveal(path.into()));
+        let end = 3 + path.width() as u16;
+        assert_eq!(click(&mut chat, end, 0), Action::None);
+        drag(&mut chat, (3, 0), (end - 1, 0));
+        render(&mut chat, 64, 12);
+        assert_eq!(
+            chat.selection.take_pending_copy(),
+            Some(Action::Copy(path.into()))
+        );
+    }
+
+    #[test]
+    fn wrapped_image_targets_follow_scrolling_and_cancel_on_drag() {
+        use MouseButton::Left;
+        let mut chat = Chat::default();
+        let path = "art/abcdefghijklmnopqrstu.png";
+        finish_reply(&mut chat, &format!("Here\n`{path}`\n1\n2\n3\n4\n5\n6\n7"));
+        render(&mut chat, 22, 10);
+        assert_eq!(click(&mut chat, 4, 0), Action::None);
+        chat.scroll = 2;
+        let rows = render(&mut chat, 22, 10);
+        assert!(rows[0].contains(".png"));
+        assert_eq!(click(&mut chat, 3, 0), Action::Reveal(path.into()));
+        chat.handle(mouse(MouseEventKind::Down(Left), 3, 0));
+        chat.handle(mouse(MouseEventKind::Drag(Left), 4, 0));
+        assert_eq!(
+            chat.handle(mouse(MouseEventKind::Up(Left), 3, 0)),
+            Action::None
+        );
+    }
+
+    #[test]
+    fn files_and_images_share_one_action_only_after_the_reply_completes() {
+        let mut chat = Chat::default();
+        chat.messages.push(Role::User, "[Image] user.png".into());
+        chat.messages.activity(
+            "f".into(),
+            Activity::File("Edit files", "folder/my code.rs".into()),
+            ActivityState::Completed,
+        );
+        let text = "![preview](art/demo 1.png) and [file](reports/Q4 report.pdf)\n`src/lib.rs:42:5` README.md\n```\ncode.png\n```\n![remote](https://example.com/remote.png)".to_owned();
+        chat.messages.delta("m".into(), text.clone());
+        render(&mut chat, 80, 16);
+        assert_eq!(click(&mut chat, 4, 5), Action::None);
+        chat.messages.complete(Some("m".into()), text);
+        let rows = render(&mut chat, 80, 16);
+        assert!(!rows.join("").contains("[Open]"));
+        for (y, name) in [
+            (2, "folder/my code.rs"),
+            (4, "art/demo 1.png"),
+            (4, "reports/Q4 report.pdf"),
+            (5, "src/lib.rs"),
+            (5, "README.md"),
+        ] {
+            let row = &rows[y];
+            let col = row[..row.find(name).unwrap()].width() as u16;
+            assert_eq!(click(&mut chat, col, y as u16), Action::Reveal(name.into()));
+        }
+        for (x, y) in [(4, 0), (6, 6), (16, 7)] {
+            assert_eq!(click(&mut chat, x, y), Action::None);
+        }
+    }
+
+    #[test]
+    fn git_diff_clicks_use_worktree_root_and_ignore_counts_and_drag() {
+        let mut chat = chat_with_diff();
+        let rows = render(&mut chat, 100, 24);
+        let x = rows[1].find("demo.rs").unwrap() as u16;
+        assert_eq!(
+            click(&mut chat, x, 1),
+            Action::Reveal(Path::new("/work").join("demo.rs"))
+        );
+        assert_eq!(click(&mut chat, x + 7, 1), Action::None);
+        chat.handle(mouse(MouseEventKind::Down(MouseButton::Left), x, 1));
+        chat.handle(mouse(MouseEventKind::Drag(MouseButton::Left), x + 1, 1));
+        assert_eq!(
+            chat.handle(mouse(MouseEventKind::Up(MouseButton::Left), x, 1)),
+            Action::None
+        );
+    }
+
     fn drag(chat: &mut Chat, from: (u16, u16), to: (u16, u16)) {
         use MouseButton::Left;
         chat.handle(mouse(MouseEventKind::Down(Left), from.0, from.1));
@@ -2229,7 +2371,7 @@ mod tests {
                 }
                 .into(),
             ],
-            in_repo: true,
+            root: Some("/work".into()),
         }));
         chat
     }

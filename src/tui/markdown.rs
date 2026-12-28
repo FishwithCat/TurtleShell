@@ -2,8 +2,8 @@
 //! User drafts, commands, and approval details must always stay literal.
 use ratatui::{style::Stylize, text::Line};
 
-use super::plain_text;
 use super::theme::THEME as T;
+use super::{paths, plain_text};
 
 pub(super) fn lines(text: &str) -> Vec<Line<'_>> {
     let mut fence: Option<(&str, &str)> = None;
@@ -100,22 +100,43 @@ fn code<'a>(mut rest: &'a str, language: &str) -> Line<'a> {
     line
 }
 
-fn prose<'a>(line: &mut Line<'a>, text: &'a str) {
+fn prose<'a>(line: &mut Line<'a>, mut text: &'a str) {
+    // Show the actual local path even when a Markdown link has a different label.
+    let mut offset = 0;
+    while let Some((before, rest)) = text[offset..].split_once("](") {
+        offset += before.len() + 2;
+        let Some((target, remainder)) = rest.split_once(')') else {
+            break;
+        };
+        let Some((prefix, label)) = text[..offset - 2].rsplit_once('[') else {
+            continue;
+        };
+        let path = target.trim_start_matches('<').trim_end_matches('>');
+        if !paths::local(paths::location(path)) || path.starts_with('#') {
+            continue;
+        }
+        words(line, prefix.strip_suffix('!').unwrap_or(prefix));
+        if !label.is_empty() && label != path {
+            line.push_span(plain_text(label));
+            line.push_span(" · ");
+        }
+        line.push_span(paths::span(path));
+        text = remainder;
+        offset = 0;
+    }
+    words(line, text);
+}
+
+fn words<'a>(line: &mut Line<'a>, text: &'a str) {
     let mut start = 0;
     let mut offset = 0;
     for token in text.split_inclusive(char::is_whitespace) {
         let path = token.trim_end_matches(|c: char| c.is_whitespace() || ",.;:，。".contains(c));
-        if path.contains('/')
-            && !path.contains("://")
-            && path
-                .rsplit('/')
-                .next()
-                .is_some_and(|name| name.contains('.'))
-        {
+        if paths::candidate(path) {
             if offset > start {
                 line.push_span(plain_text(&text[start..offset]));
             }
-            line.push_span(plain_text(path).fg(T.accent));
+            line.push_span(paths::span(path));
             start = offset + path.len();
         }
         offset += token.len();
@@ -152,13 +173,23 @@ fn inline(mut rest: &str) -> Line<'_> {
         if content.is_empty() {
             line.push_span(plain_text(&tail[..2 * marker.len()]));
         } else if marker.starts_with('`') {
-            line.push_span(plain_text(content).fg(T.accent));
+            line.push_span(if paths::candidate(content) {
+                paths::span(content)
+            } else {
+                plain_text(content).fg(T.accent)
+            });
         } else if content.contains('`') {
             // The paired strong delimiters ensure content has no further "**".
             line.spans
                 .extend(inline(content).spans.into_iter().map(|s| s.bold()));
         } else {
-            line.push_span(plain_text(content).bold());
+            line.push_span(
+                if paths::candidate(content) && !content.contains(char::is_whitespace) {
+                    paths::span(content).bold()
+                } else {
+                    plain_text(content).bold()
+                },
+            );
         }
         rest = next;
     }

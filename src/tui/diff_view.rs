@@ -5,7 +5,7 @@ use std::sync::Arc;
 use crossterm::event::KeyCode;
 use ratatui::{
     Frame,
-    layout::{Constraint, Layout, Rect},
+    layout::{Constraint, Layout, Position, Rect},
     style::Stylize,
     text::Line,
     widgets::{Paragraph, Wrap},
@@ -299,6 +299,8 @@ fn line_digits(file: &FileDiff) -> usize {
 #[derive(Default)]
 pub(super) struct DiffView {
     pub focused: bool,
+    root: PathBuf,
+    titles: Vec<(Rect, usize)>,
     // While viewing one file, remember the list viewport relative to its header.
     // Positive offsets mean the list was scrolled into an inline preview.
     list_offset: Option<isize>,
@@ -320,6 +322,14 @@ pub(super) struct DiffView {
 }
 
 impl DiffView {
+    pub fn path_at(&self, pointer: Position) -> Option<PathBuf> {
+        let (_, index) = self
+            .titles
+            .iter()
+            .find(|(area, _)| area.contains(pointer))?;
+        Some(self.root.join(&self.files.get(*index)?.path))
+    }
+
     pub fn is_empty(&self) -> bool {
         self.files.is_empty()
     }
@@ -346,8 +356,12 @@ impl DiffView {
 
     pub fn update(&mut self, result: anyhow::Result<Report>) {
         match result {
-            Ok(Report { in_repo: false, .. }) => *self = Self::default(),
-            Ok(Report { files, .. }) => {
+            Ok(Report { root: None, .. }) => *self = Self::default(),
+            Ok(Report {
+                root: Some(root),
+                files,
+            }) => {
+                self.root = root;
                 // Anchor the viewport to a path when earlier files change size or disappear.
                 let mut source = Source::default();
                 let mut above = 0;
@@ -631,6 +645,7 @@ impl DiffView {
     }
 
     pub fn draw(&mut self, frame: &mut Frame, area: Rect) {
+        self.titles.clear();
         self.resize(area.width);
         let [header, body, keys] = Layout::vertical([
             Constraint::Length(1),
@@ -704,8 +719,12 @@ impl DiffView {
         for (index, file) in self.files[..end].iter().enumerate().skip(self.top_file()) {
             let Some(title) = lines.next() else { break };
             // Keep the filename visible when the viewport starts inside a hunk.
-            self.summary
-                .draw_title(frame, title, file, self.focused && index == self.selected);
+            let name =
+                self.summary
+                    .draw_title(frame, title, file, self.focused && index == self.selected);
+            if file.status != FileStatus::Deleted {
+                self.titles.push((name, index));
+            }
             if !self.is_expanded(index) {
                 continue;
             }
@@ -921,7 +940,7 @@ impl DiffSummary {
         area
     }
 
-    fn draw_title(&self, frame: &mut Frame, area: Rect, file: &FileDiff, selected: bool) {
+    fn draw_title(&self, frame: &mut Frame, area: Rect, file: &FileDiff, selected: bool) -> Rect {
         let pointer = if selected {
             "❯".fg(T.accent).bold()
         } else {
@@ -969,7 +988,14 @@ impl DiffSummary {
             name.width = name.right() - arrow.right();
             name.x = arrow.right();
         }
+        name.width = usize::from(name.width).min(path.width()) as u16;
+        let path = if file.status == FileStatus::Deleted {
+            path
+        } else {
+            path.underlined()
+        };
         super::draw_path(frame, name, path);
+        name
     }
 }
 
@@ -1110,7 +1136,7 @@ mod tests {
                     })
                 })
                 .collect(),
-            in_repo: true,
+            root: Some("/work".into()),
         }
     }
 

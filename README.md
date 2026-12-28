@@ -35,6 +35,10 @@ In terminals with bracketed paste, chat folds a paste of at least 10 lines into 
 
 Copy an image or take a screenshot to the clipboard, then press **Ctrl+V** in chat, including on macOS. Each paste inserts an `[Image]` label at the cursor. You can mix several images with text, send an image alone, or remove a label with Backspace or Delete. Press Enter to send. This shortcut requires a local desktop clipboard and a model that accepts images. It is unavailable over SSH. If the selected DeepSeek model accepts only text, press **Ctrl+P** to switch models without losing the draft.
 
+**Click an underlined file path** to locate it in Finder, File Explorer or your Linux file manager. This works for generated images, local files in completed replies, file activity and current filenames in Git diff. Linux may open just the containing folder. Dragging across a chat path still copies text. Over SSH, clicking copies the path via OSC 52.
+
+Relative paths in chat start in the directory where you launched `tsh`. Git diff paths start at the worktree root. Use backticks or Markdown links for paths with spaces. URLs, fenced code blocks and pasted `[Image]` labels stay as text.
+
 Type **`/new`** on its own while idle to start a fresh chat. This clears the conversation and its summary once the new thread is ready. Your provider, model, reasoning effort, working directory and Git changes stay in place.
 
 The footer shows a spinner and elapsed time while connecting or working. Chat keeps shell commands (`$`) and tool calls (`◆`) in the order they started. Each call updates in place with its status or exit code. Commands in the same shell call appear on separate lines with each pipeline kept together and one exit code for the whole call. If you scroll up during a reply, a count above the draft shows how many new lines arrived. Scroll back to the bottom to resume following the reply.
