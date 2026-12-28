@@ -18,11 +18,64 @@ use super::theme::{self, THEME as T};
 use super::{Action, SessionInfo, plain_text};
 use crate::session::{Model, Selection, Session};
 
-pub(super) fn model_label(name: &str) -> &str {
+fn model_label(name: &str) -> &str {
     if name.is_empty() {
         "Codex default"
     } else {
         name
+    }
+}
+
+fn codex_home() -> Option<PathBuf> {
+    env::var_os("CODEX_HOME")
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| env::home_dir().map(|p| p.join(".codex")))
+}
+
+// Preview only. Leave the model unset in thread/start so Codex can resolve
+// project settings and any changes made since the UI opened.
+#[derive(Default)]
+pub(super) struct Defaults {
+    model: String,
+    effort: Option<String>,
+}
+
+impl Defaults {
+    pub fn read() -> Option<Self> {
+        let config = fs::read_to_string(codex_home()?.join("config.toml")).ok()?;
+        Self::parse(&config)
+    }
+
+    pub fn parse(config: &str) -> Option<Self> {
+        let root = toml_edit::Document::parse(config).ok()?;
+        let profile = match root.get("profile") {
+            Some(name) => Some(root.get("profiles")?.get(name.as_str()?)?.as_table_like()?),
+            None => None,
+        };
+        let setting = |key: &str| {
+            profile
+                .and_then(|p| p.get(key))
+                .or_else(|| root.get(key))?
+                .as_str()
+                .filter(|value| !value.trim().is_empty() && !value.contains(char::is_control))
+                .map(str::to_owned)
+        };
+        Some(Self {
+            model: setting("model")?,
+            effort: setting("model_reasoning_effort"),
+        })
+    }
+
+    pub fn display<'a>(&'a self, info: &'a SessionInfo) -> (&'a str, Option<&'a str>) {
+        if info.model.is_empty() {
+            (
+                model_label(&self.model),
+                info.effort.as_deref().or(self.effort.as_deref()),
+            )
+        } else {
+            (&info.model, info.effort.as_deref())
+        }
     }
 }
 
@@ -39,11 +92,7 @@ struct CachedModel {
 }
 
 fn cached_models() -> Option<Vec<Model>> {
-    let home = env::var_os("CODEX_HOME")
-        .filter(|path| !path.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| env::home_dir().map(|p| p.join(".codex")))?;
-    let bytes = fs::read(home.join("models_cache.json")).ok()?;
+    let bytes = fs::read(codex_home()?.join("models_cache.json")).ok()?;
     parse_cache(&bytes)
 }
 
@@ -217,7 +266,7 @@ impl ModelPicker {
         }
     }
 
-    pub fn draw(&self, frame: &mut Frame, area: Rect, info: &SessionInfo) {
+    pub fn draw(&self, frame: &mut Frame, area: Rect, info: &SessionInfo, defaults: &Defaults) {
         let panel = super::picker::centered(
             area,
             100,
@@ -284,7 +333,12 @@ impl ModelPicker {
             }
             let remaining = (list.width as usize).saturating_sub(line.width() + 2);
             if remaining >= 12 {
-                line.push_span(detail(&model.description, remaining));
+                let description = if model.name.is_empty() {
+                    &defaults.model
+                } else {
+                    &model.description
+                };
+                line.push_span(detail(description, remaining));
             }
             line
         });
@@ -329,7 +383,13 @@ impl ModelPicker {
                 description,
             );
         } else if model.name.is_empty() {
-            line.push_span("Codex default".fg(T.muted));
+            line.push_span(
+                defaults
+                    .effort
+                    .as_deref()
+                    .unwrap_or("Codex default")
+                    .fg(T.muted),
+            );
         } else {
             line.push_span("Not configurable".fg(T.muted));
         }
@@ -370,6 +430,41 @@ fn detail(text: &str, width: usize) -> Span<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preview_uses_active_profile_and_inherits_missing_fields() {
+        let defaults = Defaults::parse(
+            r#"
+            model = "base"
+            model_reasoning_effort = "high"
+            profile = "work"
+            [profiles.work]
+            model = 'custom'
+            [profiles.other]
+            model_reasoning_effort = "low"
+            "#,
+        )
+        .unwrap();
+        let mut info = SessionInfo::initial("/work".into(), None, None, None);
+        assert_eq!(defaults.display(&info), ("custom", Some("high")));
+        info.effort = Some("medium".into());
+        assert_eq!(defaults.display(&info), ("custom", Some("medium")));
+        info.model = "explicit".into();
+        info.effort = None;
+        assert_eq!(defaults.display(&info), ("explicit", None));
+    }
+
+    #[test]
+    fn preview_ignores_invalid_or_missing_models() {
+        for config in [
+            "model =",
+            "model = ' '",
+            "[profiles.other]\nmodel = 'other'",
+            "model = 42",
+        ] {
+            assert!(Defaults::parse(config).is_none());
+        }
+    }
 
     #[test]
     fn reads_listed_models_and_efforts_from_codex_cache() {

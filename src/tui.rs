@@ -15,7 +15,7 @@ use crossterm::event::{
     KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
 };
 use crossterm::execute;
-use futures_util::{StreamExt, TryStreamExt};
+use futures_util::{FutureExt, StreamExt, TryStreamExt};
 use ratatui::{
     Frame,
     buffer::Buffer,
@@ -178,6 +178,7 @@ async fn chat_loop(
     let mut chat = Chat::default();
     let mut action = Action::None;
     let mut catalog = model_picker::Catalog::default();
+    let mut defaults = tokio::task::spawn_blocking(model_picker::Defaults::read).fuse();
     let mut reveal_tasks = tokio::task::JoinSet::new();
     let mut changes = std::pin::pin!(crate::diff::watch(info.cwd.clone()));
     // Until the first send, info holds only local options. Later a selection
@@ -208,6 +209,7 @@ async fn chat_loop(
             Action::New if connected.is_none() => {
                 chat = Chat {
                     diff: mem::take(&mut chat.diff),
+                    defaults: mem::take(&mut chat.defaults),
                     ..Chat::default()
                 };
             }
@@ -327,6 +329,10 @@ async fn chat_loop(
                 break copy;
             }
             tokio::select! {
+                Ok(Some(preview)) = &mut defaults, if connected.is_none() => {
+                    chat.defaults = preview;
+                    break Action::None;
+                }
                 Some(result) = reveal_tasks.join_next(), if !reveal_tasks.is_empty() => {
                     if let Err(error) = result.map_err(anyhow::Error::from).and_then(|r| r) {
                         chat.error(anyhow::anyhow!("{error:#}"));
@@ -434,6 +440,7 @@ impl Role {
 
 #[derive(Default)]
 struct Chat {
+    defaults: model_picker::Defaults,
     diff: DiffView,
     diff_area: Rect,
     picker: Option<Picker>,
@@ -1122,7 +1129,7 @@ impl Chat {
         }
         self.draw_slash(frame, menu_area);
         if let Some(picker) = &self.picker {
-            picker.draw(frame, area, info);
+            picker.draw(frame, area, info, &self.defaults);
         }
     }
 
@@ -1160,11 +1167,8 @@ impl Chat {
         info: &SessionInfo,
         hidden_diff: bool,
     ) -> bool {
-        let mut model = Line::from(
-            plain_text(model_picker::model_label(&info.model))
-                .bold()
-                .fg(Color::Reset),
-        );
+        let (name, effort) = self.defaults.display(info);
+        let mut model = Line::from(plain_text(name).bold().fg(Color::Reset));
         let width = area.width as usize;
         let mut wrap_status = false;
         let elapsed = self.elapsed();
@@ -1233,7 +1237,7 @@ impl Chat {
         let actions = self.footer_actions(budget, hidden_diff);
         let action_width = actions.width();
         let separator = if action_width > 0 { 3 } else { 0 };
-        if let Some(level) = info.effort.as_deref().map(plain_text)
+        if let Some(level) = effort.map(plain_text)
             && action_width + separator + model.width() + 1 + level.width() <= budget
         {
             model.push_span(" ");
@@ -1789,6 +1793,42 @@ mod tests {
             chat.connecting_input(key(KeyCode::Esc), Action::None),
             Action::Quit
         );
+    }
+
+    #[test]
+    fn startup_preview_updates_the_footer_and_open_picker_without_changing_selection() {
+        let mut terminal = Terminal::new(TestBackend::new(100, 15)).unwrap();
+        let info = SessionInfo::initial("/work".into(), None, None, None);
+        let mut chat = Chat::default();
+        chat.draft.insert("unsent");
+        let mut screen = |chat: &mut Chat| {
+            terminal
+                .draw(|frame| chat.draw(frame, &info, None))
+                .unwrap();
+            terminal
+                .backend()
+                .buffer()
+                .content
+                .iter()
+                .map(|c| c.symbol())
+                .collect::<String>()
+        };
+        assert!(screen(&mut chat).ends_with("Codex default "));
+        chat.picker = Some(Picker::Model(
+            ModelPicker::new(vec![crate::session::Model::default()], &info).unwrap(),
+        ));
+        chat.defaults =
+            model_picker::Defaults::parse("model = 'configured'\nmodel_reasoning_effort = 'high'")
+                .unwrap();
+        let preview = screen(&mut chat);
+        assert!(preview.contains("Codex default ✓") && preview.matches("configured").count() == 2);
+        assert!(preview.ends_with("configured high "));
+        assert_eq!(
+            chat.handle(key(KeyCode::Enter)),
+            Action::ApplyModel(info.selection())
+        );
+        assert!(info.model.is_empty() && info.effort.is_none());
+        assert_eq!(chat.draft.text, "unsent");
     }
 
     #[tokio::test]

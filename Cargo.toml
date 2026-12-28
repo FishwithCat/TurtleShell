@@ -27,6 +27,7 @@ shell-words = "1"
 similar = "2.7"
 tempfile = "3"
 tokio = { version = "1", features = ["io-util", "macros", "process", "rt", "time"] }
+toml_edit = { version = "0.25", default-features = false, features = ["parse"] }
 tree-sitter = "0.26"
 tree-sitter-bash = "0.25"
 unicode-segmentation = "1"

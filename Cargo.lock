@@ -1926,6 +1926,7 @@ dependencies = [
  "similar",
  "tempfile",
  "tokio",
+ "toml_edit",
  "tree-sitter",
  "tree-sitter-bash",
  "unicode-segmentation",

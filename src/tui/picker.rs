@@ -58,9 +58,15 @@ impl Picker {
         }
     }
 
-    pub fn draw(&self, frame: &mut Frame, area: Rect, info: &SessionInfo) {
+    pub fn draw(
+        &self,
+        frame: &mut Frame,
+        area: Rect,
+        info: &SessionInfo,
+        defaults: &super::model_picker::Defaults,
+    ) {
         match self {
-            Self::Model(model) => model.draw(frame, area, info),
+            Self::Model(model) => model.draw(frame, area, info, defaults),
             Self::Resume(picker) => picker.draw(frame, area),
             Self::Permissions(selected) => selected.draw(frame, area, info.permissions),
         }

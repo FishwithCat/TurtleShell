@@ -21,7 +21,9 @@ cd /path/to/project
 tsh
 ```
 
-Chat opens locally. You can edit a draft, inspect the Git diff and choose a model or permissions before starting Codex. The footer shows `Codex default` until you choose a model or Codex reports the configured one. Press **Enter** to connect and send your first message. While `connecting…` is visible, **Esc** cancels the connection and keeps your draft. **Ctrl+C** exits.
+Chat opens locally. You can edit a draft, inspect the Git diff and choose a model or permissions before starting Codex. TurtleShell reads `$CODEX_HOME/config.toml` (normally `~/.codex/config.toml`) in the background to preview the model and reasoning effort in the footer. The preview includes the active profile. If no model is available, the footer shows `Codex default`. After connection, the footer shows the model Codex reports, which may differ due to project settings.
+
+Press **Enter** to connect and send your first message. While `connecting…` is visible, **Esc** cancels the connection and keeps your draft. **Ctrl+C** exits.
 
 Press **Enter** to send a message. For a new line, press **Shift+Enter** or **Alt+Enter**. If your terminal sends these as plain Enter, use **Ctrl+J**. The input field grows to fit up to ten lines, depending on terminal height, then scrolls with the cursor. Use **↑ / ↓** to move between lines, including automatically wrapped lines.
 
