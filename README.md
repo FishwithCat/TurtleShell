@@ -45,6 +45,8 @@ Relative paths in chat start in the directory where you launched `tsh`. Git diff
 
 Type **`/new`** on its own while idle to start a fresh chat. This clears the conversation and its summary once the new thread is ready. Your provider, model, reasoning effort, working directory and Git changes stay in place.
 
+While the footer shows `starting new chat…`, you can type your next message. Press **Enter** to queue it for the new chat or **Esc** to return a queued message to editing. If the new chat fails to start, TurtleShell restores the previous conversation and keeps your draft unsent.
+
 The footer shows a spinner and elapsed time while connecting or working. Chat keeps shell commands (`$`) and tool calls (`◆`) in the order they started. Each call updates in place with its status or exit code. Commands in the same shell call appear on separate lines with each pipeline kept together and one exit code for the whole call. If you scroll up during a reply, a count above the draft shows how many new lines arrived. Scroll back to the bottom to resume following the reply.
 
 ### Appearance

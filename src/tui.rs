@@ -172,40 +172,28 @@ async fn chat_loop<F: Future<Output = Result<Session>>>(
             _ => true,
         })
     });
-    let mut chat = Chat {
-        busy_since: Some(Instant::now()),
-        ..Default::default()
-    };
-    // Keep one startup future alive across redraws. Quitting drops it and its child process.
-    let mut connecting = std::pin::pin!(start(None));
+    let mut chat = Chat::default();
+    let mut input = None;
     let mut action = Action::None;
     let session = loop {
-        terminal.draw(|frame| chat.draw_connecting(frame, &action))?;
-        tokio::select! {
-            _ = tokio::time::sleep(TICK) => {},
-            result = &mut connecting => match result {
-                Err(err) if err.is::<MissingKey>() => {
-                    let Some(key) = request_key(terminal, &mut events).await? else {return Ok(())};
-                    connecting.set(start(Some(key)));
-                }
-                result => break connected.insert(result?),
-            },
-            event = events.next() => {
-                let event = event.context("Terminal input closed")??;
-                action = chat.connecting_input(event, action);
-                match action {
-                    Action::Quit => return Ok(()),
-                    Action::PasteImage => {
-                        chat.paste_image().await;
-                        action = Action::None;
-                    }
-                    _ => {}
+        let Some((result, queued)) = chat
+            .wait_for_chat(terminal, &mut events, start(input), action, false)
+            .await?
+        else {
+            return Ok(());
+        };
+        action = queued;
+        match result {
+            Err(err) if err.is::<MissingKey>() => {
+                input = request_key(terminal, &mut events).await?;
+                if input.is_none() {
+                    return Ok(());
                 }
             }
+            result => break connected.insert(result?),
         }
     };
 
-    chat.busy_since = None;
     let mut reveal_tasks = tokio::task::JoinSet::new();
     let mut changes = std::pin::pin!(crate::diff::watch(session.info().cwd.clone()));
     loop {
@@ -283,10 +271,12 @@ async fn chat_loop<F: Future<Output = Result<Session>>>(
                     Ok(()) => {}
                 }
             }
-            Action::New => match session.new_chat().await {
-                Ok(()) => chat.reset_conversation(),
-                Err(error) => chat.error(error),
-            },
+            Action::New => {
+                action = chat
+                    .new_chat(terminal, &mut events, session.new_chat())
+                    .await?;
+                continue;
+            }
             Action::Respond(id, response) => {
                 if let Err(error) = session.respond(id, response).await {
                     chat.error(error);
@@ -431,6 +421,75 @@ enum Action {
 }
 
 impl Chat {
+    async fn new_chat(
+        &mut self,
+        terminal: &mut ratatui::Terminal<impl ratatui::backend::Backend>,
+        events: &mut (impl futures_util::Stream<Item = std::io::Result<Event>> + Unpin),
+        start: impl Future<Output = Result<()>>,
+    ) -> Result<Action> {
+        // Keep the old view intact until Codex commits the switch.
+        let mut next = Chat::default();
+        match next
+            .wait_for_chat(terminal, events, start, Action::None, true)
+            .await?
+        {
+            None => Ok(Action::Quit),
+            Some((Ok(()), queued)) => {
+                next.diff = mem::take(&mut self.diff);
+                *self = next;
+                Ok(queued)
+            }
+            Some((Err(error), _)) => {
+                // Never dispatch an action intended for the new thread on the old one.
+                self.draft = next.draft;
+                self.slash = next.slash;
+                self.error(anyhow::anyhow!("Still in the previous chat. {error}"));
+                Ok(Action::None)
+            }
+        }
+    }
+
+    async fn wait_for_chat<T>(
+        &mut self,
+        terminal: &mut ratatui::Terminal<impl ratatui::backend::Backend>,
+        events: &mut (impl futures_util::Stream<Item = std::io::Result<Event>> + Unpin),
+        start: impl Future<Output = T>,
+        mut queued: Action,
+        new_chat: bool,
+    ) -> Result<Option<(T, Action)>> {
+        // Pin one request across redraws. Only quitting can drop it mid-RPC.
+        let mut start = std::pin::pin!(start);
+        self.busy_since = Some(Instant::now());
+        // Avoid flashing a loading screen for fast switches. Input still wakes us immediately.
+        let mut draw = !new_chat;
+        loop {
+            if draw {
+                terminal.draw(|frame| self.draw_connecting(frame, &queued, new_chat))?;
+            }
+            draw = true;
+            tokio::select! {
+                _ = tokio::time::sleep(TICK) => {},
+                result = &mut start => {
+                    self.busy_since = None;
+                    return Ok(Some((result, queued)));
+                }
+                event = events.next() => {
+                    let event = event.context("Terminal input closed")??;
+                    queued = self.connecting_input(event, queued);
+                    match queued {
+                        Action::Quit => return Ok(None),
+                        Action::New if new_chat => queued = Action::None,
+                        Action::PasteImage => {
+                            self.paste_image().await;
+                            queued = Action::None;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+
     async fn paste_image(&mut self) {
         match image_paste::read().await {
             Ok(png) => self.draft.paste_image(png),
@@ -466,7 +525,7 @@ impl Chat {
         Some(Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).areas(area))
     }
 
-    fn draw_connecting(&mut self, frame: &mut Frame, queued: &Action) {
+    fn draw_connecting(&mut self, frame: &mut Frame, queued: &Action, new_chat: bool) {
         let Some([body, footer]) = Self::chat_area(frame) else {
             return;
         };
@@ -474,17 +533,24 @@ impl Chat {
         if *queued == Action::None {
             self.draw_slash(frame, history);
         }
-        let status = match queued {
-            Action::New => "new chat queued · Esc cancel · connecting…",
-            Action::Send => "message queued · Esc cancel · connecting…",
-            Action::ChooseModel => "model picker queued · Esc cancel · connecting…",
-            Action::ChoosePermissions | Action::CyclePermissions => {
-                "permissions queued · Esc cancel · connecting…"
-            }
-            _ => "connecting…",
+        let pending = match queued {
+            Action::New => "new chat queued",
+            Action::Send => "message queued",
+            Action::ChooseModel => "model picker queued",
+            Action::ChoosePermissions | Action::CyclePermissions => "permissions queued",
+            _ => "",
         };
         let elapsed = self.elapsed();
-        let mut line = Line::from(vec![spinner(elapsed).into(), status.into()]);
+        let mut line = Line::from(spinner(elapsed));
+        if !pending.is_empty() {
+            line.push_span(pending);
+            line.push_span(" · Esc cancel · ");
+        }
+        line.push_span(if new_chat {
+            "starting new chat…"
+        } else {
+            "connecting…"
+        });
         if elapsed.as_secs() > 0 {
             line.push_span(format!(" {}s", elapsed.as_secs()));
         }
@@ -656,13 +722,6 @@ impl Chat {
             _ => {}
         }
         Action::None
-    }
-
-    fn reset_conversation(&mut self) {
-        *self = Chat {
-            diff: mem::take(&mut self.diff),
-            ..Default::default()
-        };
     }
 
     fn reset_reply(&mut self) {
@@ -1580,7 +1639,7 @@ mod tests {
         }
         let mut terminal = Terminal::new(TestBackend::new(80, 12)).unwrap();
         terminal
-            .draw(|frame| chat.draw_connecting(frame, &action))
+            .draw(|frame| chat.draw_connecting(frame, &action, false))
             .unwrap();
         let screen: String = terminal
             .backend()
@@ -1969,8 +2028,8 @@ mod tests {
         assert_eq!(chat.draft.text, "unsent");
     }
 
-    #[test]
-    fn new_is_idle_only_and_clears_the_chat_view() {
+    #[tokio::test]
+    async fn new_is_idle_only_and_clears_the_chat_view() {
         let mut chat = Chat::default();
         chat.draft.insert("old");
         chat.started("busy".into());
@@ -1978,10 +2037,72 @@ mod tests {
         assert_eq!(chat.handle(key(KeyCode::Enter)), Action::None);
         finish_reply(&mut chat, "old answer");
         assert_eq!(chat.handle(key(KeyCode::Enter)), Action::New);
-        chat.reset_conversation();
+        let mut terminal = Terminal::new(TestBackend::new(80, 12)).unwrap();
+        let mut events = futures_util::stream::pending();
+        let action = chat
+            .new_chat(&mut terminal, &mut events, ready(Ok(())))
+            .await
+            .unwrap();
+        assert_eq!(action, Action::None);
         assert!(chat.messages.is_empty() && chat.draft.text.is_empty());
         chat.draft.insert("/new task");
         assert_eq!(chat.handle(key(KeyCode::Enter)), Action::Send);
+    }
+
+    #[tokio::test]
+    async fn new_chat_queues_only_for_the_new_thread_and_keeps_the_draft_on_failure() {
+        use std::{cell::Cell, future::poll_fn, task::Poll};
+
+        for success in [true, false] {
+            let mut chat = Chat::default();
+            finish_reply(&mut chat, "previous answer");
+            let mut terminal = Terminal::new(TestBackend::new(80, 12)).unwrap();
+            // Resolve the request only after all keystrokes have been handled.
+            let typed = Cell::new(false);
+            let mut events = futures_util::stream::iter([
+                Event::Paste("next question".into()),
+                key(KeyCode::Enter),
+                key(KeyCode::Char('!')),
+            ])
+            .map(|event| {
+                typed.set(event == key(KeyCode::Char('!')));
+                Ok(event)
+            })
+            .chain(futures_util::stream::pending());
+            let action = chat
+                .new_chat(&mut terminal, &mut events, async {
+                    poll_fn(|_| {
+                        if typed.get() {
+                            Poll::Ready(())
+                        } else {
+                            Poll::Pending
+                        }
+                    })
+                    .await;
+                    anyhow::ensure!(success, "refused");
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            let screen: String = terminal
+                .backend()
+                .buffer()
+                .content
+                .iter()
+                .map(|c| c.symbol())
+                .collect();
+            assert!(screen.contains("message queued · Esc cancel · starting new chat"));
+            assert_eq!(chat.draft.text, "next question");
+            assert!(chat.busy_since.is_none());
+            if success {
+                assert_eq!(action, Action::Send);
+                assert!(chat.messages.is_empty());
+            } else {
+                assert_eq!(action, Action::None);
+                let screen = render(&mut chat, 80, 12).join("\n");
+                assert!(screen.contains("previous answer") && screen.contains("refused"));
+            }
+        }
     }
 
     #[test]
