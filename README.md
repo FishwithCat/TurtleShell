@@ -23,7 +23,9 @@ tsh
 
 You can type while the footer shows `connecting…`. Press Enter to queue your message for delivery when Codex is ready. Esc cancels the queued message and returns to editing. Ctrl+C exits immediately during startup.
 
-Your messages start with `❯` on the terminal’s default background. The input field uses the same background, with a thin line above and below the draft. It grows from one to three lines as you type. Each agent message streams beside its own green `●`. Progress updates stay in the conversation when the final answer arrives. Chat highlights Markdown headings, bold text, file paths and inline code in replies. Fenced code blocks have their own background and basic syntax highlighting for common language tags. The agent keeps the conversation in memory until you start a new chat or exit.
+Press **Enter** to send a message. For a new line, press **Shift+Enter** or **Alt+Enter**. If your terminal sends these as plain Enter, use **Ctrl+J**. The input field grows to fit up to ten lines, depending on terminal height, then scrolls with the cursor. Use **↑ / ↓** to move between lines, including automatically wrapped lines.
+
+Your messages start with `❯` on the terminal’s default background. The input field uses the same background, with a thin line above and below the draft. Each agent message streams beside its own green `●`. Progress updates stay in the conversation when the final answer arrives. Chat highlights Markdown headings, bold text, file paths and inline code in replies. Fenced code blocks have their own background and basic syntax highlighting for common language tags. The agent keeps the conversation in memory until you start a new chat or exit.
 
 **Press Enter while the agent works** to ask a follow-up or change direction in the same turn. You can do this more than once. The footer shows `Enter steer` when your draft is ready and space permits. If the turn ends just as you press Enter, TurtleShell automatically sends your message as a new turn. Other errors leave the draft in place.
 
@@ -136,12 +138,13 @@ Use the mouse wheel or trackpad to scroll the pane under the pointer without cha
 | Shift+Tab in idle chat | Cycle through permission levels without opening the picker |
 | `/permissions` in idle chat | Choose Read only, Workspace or Allow All |
 | `/new` in idle chat | Start a fresh conversation with the selected model |
-| Ctrl+J | Insert a newline |
+| Shift+Enter, Alt+Enter or Ctrl+J in chat | Insert a newline without sending |
 | Ctrl+V in chat | Paste an image from the local clipboard |
-| Left / Right, Home / End | Move the cursor in chat |
+| Left / Right | Move the cursor in chat |
+| Home / End | Move to the start or end of the current line |
 | Ctrl+U | Clear the draft |
 | Page Up / Page Down in chat | Scroll chat by one page |
-| Up / Down in chat | Scroll chat one line at a time |
+| Up / Down in chat | Move between draft lines or scroll history at the top or bottom of the draft |
 | Esc in chat | Clear a selection, cancel an active reply or exit an idle chat |
 | Ctrl+C or right-click with a selection | Copy again and clear the selection |
 | Ctrl+C without a selection | Exit |

@@ -10,6 +10,10 @@ use crossterm::event::{
     DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event,
     EventStream, KeyCode, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind,
 };
+#[cfg(unix)]
+use crossterm::event::{
+    KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+};
 use crossterm::execute;
 use futures_util::{StreamExt, TryStreamExt};
 use ratatui::{
@@ -124,7 +128,16 @@ pub async fn run<F: Future<Output = Result<Session>>>(
     let result = async {
         let mut terminal = ratatui::try_init()?;
         execute!(stdout(), EnableBracketedPaste, EnableMouseCapture)?;
-        chat_loop(&mut terminal, start, &mut connected).await
+        // Ask supporting terminals to distinguish Shift+Enter from plain Enter.
+        #[cfg(unix)]
+        execute!(
+            stdout(),
+            PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+        )?;
+        let result = chat_loop(&mut terminal, start, &mut connected).await;
+        #[cfg(unix)]
+        execute!(stdout(), PopKeyboardEnhancementFlags)?;
+        result
     }
     .await;
     let input = execute!(stdout(), DisableMouseCapture, DisableBracketedPaste);
@@ -382,6 +395,7 @@ struct Chat {
     picker: Option<Picker>,
     messages: transcript::Transcript,
     draft: Draft,
+    editor_width: u16,
     slash: slash::Menu,
     prompts: VecDeque<Prompt>,
     reply: Draft,
@@ -452,7 +466,7 @@ impl Chat {
         Some(Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).areas(area))
     }
 
-    fn draw_connecting(&self, frame: &mut Frame, queued: &Action) {
+    fn draw_connecting(&mut self, frame: &mut Frame, queued: &Action) {
         let Some([body, footer]) = Self::chat_area(frame) else {
             return;
         };
@@ -581,6 +595,15 @@ impl Chat {
                             return action;
                         }
                     }
+                    KeyCode::Enter
+                        if !self.diff.focused
+                            && key
+                                .modifiers
+                                .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT) =>
+                    {
+                        self.slash = Default::default();
+                        self.draft.insert("\n");
+                    }
                     code @ (KeyCode::Tab
                     | KeyCode::BackTab
                     | KeyCode::Up
@@ -612,9 +635,12 @@ impl Chat {
                     }
                     KeyCode::Esc if self.turn_id.is_some() => return Action::Cancel,
                     KeyCode::Esc => return Action::Quit,
-                    KeyCode::Up | KeyCode::Down | KeyCode::PageUp | KeyCode::PageDown => {
-                        self.scroll_text(key.code)
+                    KeyCode::Up | KeyCode::Down => {
+                        if !self.draft.move_vertical(code, self.editor_width) {
+                            self.scroll_text(code);
+                        }
                     }
+                    KeyCode::PageUp | KeyCode::PageDown => self.scroll_text(code),
                     KeyCode::Enter if self.can_steer() => return Action::Send,
                     KeyCode::Enter
                         if self.turn_id.is_none() && !self.draft.text.trim().is_empty() =>
@@ -917,9 +943,10 @@ impl Chat {
         }
     }
 
-    fn draw_input(&self, frame: &mut Frame, area: Rect, min_history: u16) -> Rect {
-        let max_lines = (area.height - min_history - 2).min(3);
-        let (draft, cursor) = self.draft.layout(area.width - 2, max_lines);
+    fn draw_input(&mut self, frame: &mut Frame, area: Rect, min_history: u16) -> Rect {
+        let max_lines = (area.height - min_history - 2).min((area.height / 3).clamp(3, 10));
+        self.editor_width = area.width - 2;
+        let (draft, cursor) = self.draft.layout(self.editor_width, max_lines);
         let [history, input] = Layout::vertical([
             Constraint::Min(min_history),
             Constraint::Length(draft.height() as u16 + 2),
@@ -2296,6 +2323,101 @@ mod tests {
             .draw(|frame| chat.draw(frame, &session_info(), None))
             .unwrap();
         assert_eq!(terminal.backend().buffer()[(1, 2)].symbol(), "●");
+    }
+
+    #[test]
+    fn newline_shortcuts_never_run_commands_queue_or_steer() {
+        for newline in [
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT),
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT),
+            KeyEvent::new(KeyCode::Char('j'), KeyModifiers::CONTROL),
+        ] {
+            let mut chat = Chat::default();
+            chat.draft.insert("/new");
+            assert!(chat.slash_open());
+            assert_eq!(
+                chat.connecting_input(Event::Key(newline), Action::None),
+                Action::None
+            );
+            assert!(!chat.slash_open());
+            chat.draft.insert("第一行");
+            chat.handle(key(KeyCode::Left));
+            assert_eq!(chat.handle(Event::Key(newline)), Action::None);
+            assert_eq!(expanded_text(&chat.draft), "/new\n第一\n行");
+            assert_eq!(chat.handle(key(KeyCode::Enter)), Action::Send);
+            chat.started("turn".into());
+            chat.draft.insert("follow");
+            assert_eq!(chat.handle(Event::Key(newline)), Action::None);
+            chat.draft.insert("up");
+            assert_eq!(expanded_text(&chat.draft), "follow\nup");
+            assert_eq!(chat.handle(key(KeyCode::Enter)), Action::Send);
+        }
+    }
+
+    #[test]
+    fn vertical_motion_preserves_columns_across_short_and_wrapped_lines() {
+        let mut chat = Chat::default();
+        chat.draft.insert("中文ab\nx\n\n1234");
+        render(&mut chat, 80, 24);
+        for prefix in ["中文ab\nx\n", "中文ab\nx", "中文"] {
+            chat.handle(key(KeyCode::Up));
+            assert_eq!(chat.draft.cursor, prefix.len());
+        }
+        chat.handle(key(KeyCode::Down));
+        chat.handle(key(KeyCode::Home));
+        assert_eq!(chat.draft.cursor, "中文ab\n".len());
+        chat.handle(key(KeyCode::End));
+        assert_eq!(chat.draft.cursor, "中文ab\nx".len());
+        chat.handle(key(KeyCode::Up));
+        assert_eq!(chat.draft.cursor, 0);
+
+        chat.draft = Draft::default();
+        chat.draft.insert("中abcd🐢");
+        render(&mut chat, 10, 12); // Six editor columns.
+        chat.handle(key(KeyCode::Up));
+        assert_eq!(chat.draft.cursor, "中".len());
+        chat.handle(key(KeyCode::Down));
+        assert_eq!(chat.draft.cursor, chat.draft.text.len());
+    }
+
+    #[test]
+    fn a_newline_after_a_full_row_only_breaks_once() {
+        let mut chat = Chat::default();
+        chat.draft.insert("中文\nnext\n");
+        let (draft, cursor) = chat.draft.layout(4, 5);
+        assert_eq!(draft.height(), 3);
+        assert_eq!(cursor, Position::new(0, 2));
+        chat.handle(key(KeyCode::Left));
+        let (_, cursor) = chat.draft.layout(4, 5);
+        assert_eq!(cursor, Position::new(3, 1));
+    }
+
+    #[test]
+    fn vertical_motion_skips_the_interior_of_paste_labels() {
+        let mut chat = Chat::default();
+        let text = "long\n".repeat(12);
+        chat.draft.paste(text.clone());
+        chat.draft.insert("\nabc");
+        render(&mut chat, 80, 24);
+        chat.handle(key(KeyCode::Up));
+        chat.handle(key(KeyCode::Char('!')));
+        assert_eq!(expanded_text(&chat.draft), format!("!{text}\nabc"));
+    }
+
+    #[test]
+    fn long_drafts_grow_then_scroll_with_the_cursor() {
+        let mut chat = Chat::default();
+        chat.draft.insert("one\ntwo\nthree\nfour\nfive\nsix");
+        let screen = render(&mut chat, 60, 16);
+        assert_eq!(screen[9].trim(), "❯ two");
+        assert_eq!(screen[13].trim(), "six");
+        for _ in 0..5 {
+            chat.handle(key(KeyCode::Up));
+        }
+        let screen = render(&mut chat, 60, 16);
+        assert_eq!(screen[9].trim(), "❯ one");
+        assert_eq!(screen[13].trim(), "five");
+        assert_eq!(chat.draft.cursor, 3);
     }
 
     #[test]
