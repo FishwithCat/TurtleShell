@@ -21,7 +21,7 @@ cd /path/to/project
 tsh
 ```
 
-You can type while the footer shows `connecting…`. Press Enter to queue your message for delivery when Codex is ready. Esc cancels the queued message and returns to editing. Ctrl+C exits immediately during startup.
+Chat opens locally. You can edit a draft, inspect the Git diff and choose a model or permissions before starting Codex. The footer shows `Codex default` until you choose a model or Codex reports the configured one. Press **Enter** to connect and send your first message. While `connecting…` is visible, **Esc** cancels the connection and keeps your draft. **Ctrl+C** exits.
 
 Press **Enter** to send a message. For a new line, press **Shift+Enter** or **Alt+Enter**. If your terminal sends these as plain Enter, use **Ctrl+J**. The input field grows to fit up to ten lines, depending on terminal height, then scrolls with the cursor. Use **↑ / ↓** to move between lines, including automatically wrapped lines.
 
@@ -57,9 +57,11 @@ The default `TSH_THEME=auto` uses the background hint in `COLORFGBG` when availa
 
 When chat is idle, press **Ctrl+P** to choose a model and reasoning effort together. Your draft stays in place. You can also type `/model` or `/effort` on its own and press Enter to open the same picker.
 
+The picker opens with the built-in DeepSeek models and any models in the local Codex cache (`$CODEX_HOME/models_cache.json`, normally `~/.codex/models_cache.json`). Cached models and effort levels can be out of date. Press **R** to refresh the list from Codex in the background, especially if you use a custom provider. You can still navigate, select a model or close the picker during a refresh.
+
 - **Up / Down** moves between your default Codex provider's models and the DeepSeek models. A check mark identifies the current model and provider.
 - **Left / Right** cycles through the highlighted model’s reasoning levels. The picker keeps your preferred level when supported and otherwise starts at the model’s default.
-- **Enter** applies both settings to subsequent messages in the same chat. **Esc** dismisses the picker without changes.
+- **Enter** saves both choices locally. TurtleShell applies them when you send the next message or start a new thread with `/new`. **Esc** dismisses the picker without changes.
 
 To start chat or run a single prompt with specific settings, put `-m` (`--model`) and `-e` (`--effort`) before the prompt. You can use either flag independently.
 
@@ -86,13 +88,13 @@ TurtleShell uses the [DeepSeek Responses API](https://api-docs.deepseek.com/guid
 3. `.env` in the launch directory.
 4. `$DSH_HOME/.env`.
 
-If no key is available, enter one at the masked terminal prompt. Esc cancels the switch. The key is used only for this run. TurtleShell passes it through the Codex child process environment and never saves it to a file or system keychain. Piped and noninteractive prompts fail with setup instructions when a key is missing.
+If no key is available, TurtleShell prompts for it when starting the DeepSeek thread. Enter it at the masked terminal prompt or press Esc to cancel and keep your draft. The key is used only for this run. TurtleShell passes it through the Codex child process environment and never saves it to a file or system keychain. Piped and noninteractive prompts fail with setup instructions when a key is missing.
 
 An existing `[model_providers.deepseek]` configuration can supply its own endpoint and authentication. Custom gateways use their configured credentials. TurtleShell only looks up Harness credentials for the official endpoint. Model metadata lives in a temporary file separate from credentials and chat history.
 
 ### Switching providers
 
-**Switches share context automatically.** Select a model and press Enter. Changing providers creates a fresh temporary thread and imports the history before switching. Your next message sends that context to the selected provider. Use `/new` before switching if you want to start without earlier context. The current chat stays active if the switch fails.
+**Switches share context automatically.** When you send the next message after selecting a different provider, TurtleShell creates a fresh temporary thread and imports your chat history. The selected provider receives that context with your message. Use `/new` before sending if you want to start without earlier context. If the switch fails, the previous chat stays active and your draft remains unsent.
 
 The portable history includes completed questions, final replies and brief tool results such as exit codes, file paths and MCP tool names. These can contain private code or data. Pasted images appear as `[Image]` labels in portable history. Paste them again if the new provider needs to see them. TurtleShell skips raw tool payloads, approval replies, unfinished turns and internal reasoning.
 

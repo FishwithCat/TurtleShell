@@ -77,10 +77,12 @@ async fn main() -> Result<()> {
             io::stdout().is_terminal(),
             "Chat requires a terminal. Provide a prompt or pipe one into standard input."
         );
-        return tui::run(|key| {
-            let (cwd, model, effort) = (cwd.clone(), args.model.clone(), args.effort.clone());
-            async move { Session::start(cwd, model, effort, permissions, true, key.as_ref()).await }
-        })
+        return tui::run(session::SessionInfo::initial(
+            cwd,
+            args.model,
+            args.effort,
+            permissions,
+        ))
         .await;
     }
 

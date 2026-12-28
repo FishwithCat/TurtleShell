@@ -1,5 +1,8 @@
+use std::{env, fs, path::PathBuf};
+
 use anyhow::{Result, ensure};
 use crossterm::event::KeyCode;
+use futures_util::future::LocalBoxFuture;
 use ratatui::{
     Frame,
     layout::{Constraint, Layout, Rect},
@@ -7,17 +10,133 @@ use ratatui::{
     text::{Line, Span},
     widgets::{Block, BorderType, Borders, Clear, List, ListState, Padding},
 };
+use serde::Deserialize;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
 use super::theme::{self, THEME as T};
 use super::{Action, SessionInfo, plain_text};
-use crate::session::{Model, Selection};
+use crate::session::{Model, Selection, Session};
+
+pub(super) fn model_label(name: &str) -> &str {
+    if name.is_empty() {
+        "Codex default"
+    } else {
+        name
+    }
+}
+
+#[derive(Deserialize)]
+struct Cache {
+    models: Vec<CachedModel>,
+}
+
+#[derive(Deserialize)]
+struct CachedModel {
+    visibility: String,
+    #[serde(flatten)]
+    model: Model,
+}
+
+fn cached_models() -> Option<Vec<Model>> {
+    let home = env::var_os("CODEX_HOME")
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| env::home_dir().map(|p| p.join(".codex")))?;
+    let bytes = fs::read(home.join("models_cache.json")).ok()?;
+    parse_cache(&bytes)
+}
+
+fn parse_cache(bytes: &[u8]) -> Option<Vec<Model>> {
+    let cache: Cache = serde_json::from_slice(bytes).ok()?;
+    Some(
+        cache
+            .models
+            .into_iter()
+            .filter(|m| m.visibility == "list" && !m.model.name.is_empty())
+            .map(|m| m.model)
+            .collect(),
+    )
+}
+
+#[derive(Default)]
+pub(super) struct Catalog {
+    models: Option<Vec<Model>>,
+}
+
+impl Catalog {
+    pub fn open(&mut self, info: &SessionInfo, session: Option<&Session>) -> Result<ModelPicker> {
+        let rows = self.rows(info, session);
+        let mut picker = ModelPicker::new(rows, info)?;
+        picker.provider = session
+            .and_then(Session::default_provider)
+            .map(str::to_owned);
+        Ok(picker)
+    }
+
+    fn rows(&mut self, info: &SessionInfo, session: Option<&Session>) -> Vec<Model> {
+        let provider = session.and_then(Session::default_provider);
+        let models = self
+            .models
+            .get_or_insert_with(|| cached_models().unwrap_or_default());
+        // Keep the current default-provider model available for switching back
+        // even if the disk cache is missing or doesn't include a custom model.
+        if info.provider.as_deref() == provider
+            && !info.model.is_empty()
+            && !models.iter().any(|m| m.name == info.model)
+        {
+            models.insert(0, Model::current(info));
+        }
+        let mut rows = Model::picker_models(models.to_vec(), provider);
+        if !rows
+            .iter()
+            .any(|m| m.name == info.model && m.provider == info.provider)
+        {
+            rows.insert(0, Model::current(info));
+        }
+        if session.is_none() && !info.model.is_empty() {
+            rows.insert(0, Model::default());
+        }
+        rows
+    }
+
+    pub fn refreshed(
+        &mut self,
+        picker: &mut ModelPicker,
+        info: &SessionInfo,
+        session: Option<&Session>,
+        result: Result<Vec<Model>>,
+    ) {
+        picker.refresh = None;
+        let Ok(models) = result else {
+            picker.failed = true;
+            return;
+        };
+        self.models = Some(models);
+        let mut rows = self.rows(info, session);
+        let current = &picker.models[picker.selected];
+        if let Some(index) = rows
+            .iter()
+            .position(|m| m.name == current.name && m.provider == current.provider)
+        {
+            picker.selected = index;
+        } else {
+            // Never move Enter to a different model while the user is choosing.
+            picker.selected = picker.selected.min(rows.len());
+            rows.insert(picker.selected, current.clone());
+        }
+        picker.models = rows;
+    }
+}
 
 pub(super) struct ModelPicker {
     models: Vec<Model>,
     selected: usize,
     preferred: Option<String>,
+    cwd: PathBuf,
+    provider: Option<String>,
+    pub refresh: Option<LocalBoxFuture<'static, Result<Vec<Model>>>>,
+    failed: bool,
 }
 
 impl ModelPicker {
@@ -31,6 +150,10 @@ impl ModelPicker {
             models,
             selected,
             preferred: info.effort.clone(),
+            cwd: info.cwd.clone(),
+            provider: None,
+            refresh: None,
+            failed: false,
         })
     }
 
@@ -48,6 +171,14 @@ impl ModelPicker {
     pub fn handle(&mut self, code: KeyCode) -> Option<Action> {
         match code {
             KeyCode::Esc => return Some(Action::None),
+            KeyCode::Char('r' | 'R') if self.refresh.is_none() => {
+                self.failed = false;
+                self.refresh = Some(Box::pin(Session::fetch_models(
+                    self.cwd.clone(),
+                    self.provider.clone(),
+                )));
+                return None;
+            }
             KeyCode::Enter => {}
             _ => {
                 self.navigate(code);
@@ -123,7 +254,7 @@ impl ModelPicker {
         let name_width = self
             .models
             .iter()
-            .map(|m| plain_text(&m.name).width())
+            .map(|m| plain_text(model_label(&m.name)).width())
             .max()
             .unwrap();
         let provider_width = self
@@ -134,7 +265,7 @@ impl ModelPicker {
             .max()
             .unwrap_or_default();
         let rows = self.models.iter().enumerate().map(|(index, model)| {
-            let name = plain_text(&model.name);
+            let name = plain_text(model_label(&model.name));
             let mut line = Line::from(if index == self.selected {
                 name.fg(T.accent).bold()
             } else {
@@ -197,14 +328,22 @@ impl ModelPicker {
                 detail(&level.description, description.width as usize),
                 description,
             );
+        } else if model.name.is_empty() {
+            line.push_span("Codex default".fg(T.muted));
         } else {
             line.push_span("Not configurable".fg(T.muted));
         }
         frame.render_widget(line, effort);
-        let help = if hints.width >= 48 {
-            "↑↓ model   ←→ effort   Enter apply   Esc cancel"
+        let help = if self.refresh.is_some() {
+            "Refreshing…   Enter apply   Esc cancel"
+        } else if self.failed {
+            "Refresh failed   R retry   Enter apply   Esc cancel"
+        } else if hints.width >= 60 {
+            "↑↓ model   ←→ effort   R refresh   Enter apply   Esc cancel"
+        } else if hints.width >= 48 {
+            "↑↓ model   ←→ effort   R refresh   Enter   Esc"
         } else {
-            "↑↓  ←→  Enter  Esc"
+            "↑↓  ←→  R refresh  Enter  Esc"
         };
         frame.render_widget(theme::keys(help), hints);
     }
@@ -226,4 +365,50 @@ fn detail(text: &str, width: usize) -> Span<'_> {
     }
     prefix.push('…');
     prefix.fg(T.muted)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_listed_models_and_efforts_from_codex_cache() {
+        let models = parse_cache(
+            br#"{"models":[
+            {"slug":"hidden","visibility":"hide"},
+            {"slug":"gpt","visibility":"list","default_reasoning_level":"high",
+             "supported_reasoning_levels":[{"effort":"high","description":"More reasoning"}]}
+        ]}"#,
+        )
+        .unwrap();
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].name, "gpt");
+        assert_eq!(models[0].default_effort.as_deref(), Some("high"));
+        assert_eq!(models[0].efforts[0].name, "high");
+        assert!(parse_cache(b"invalid").is_none());
+    }
+
+    #[test]
+    fn deepseek_is_available_without_cache_and_stays_selected_during_refresh() {
+        let info = SessionInfo::initial("/work".into(), None, None, None);
+        let mut catalog = Catalog {
+            models: Some(vec![]),
+        };
+        let mut picker = catalog.open(&info, None).unwrap();
+        assert!(picker.refresh.is_none());
+        picker.navigate(KeyCode::Down);
+        picker.navigate(KeyCode::Right);
+        picker.handle(KeyCode::Char('r'));
+        assert!(picker.refresh.is_some());
+        let models = serde_json::from_str(r#"[{"model":"new"}]"#).unwrap();
+        catalog.refreshed(&mut picker, &info, None, Ok(models));
+        assert_eq!(
+            picker.handle(KeyCode::Enter),
+            Some(Action::ApplyModel(Selection {
+                provider: Some("deepseek".into()),
+                model: "deepseek-flash".into(),
+                effort: Some("max".into()),
+            }))
+        );
+    }
 }

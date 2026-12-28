@@ -115,6 +115,7 @@ fn activity(item: &Value, completed: bool) -> Option<Update> {
     })
 }
 
+#[derive(Clone, PartialEq)]
 pub struct SessionInfo {
     pub model: String,
     pub effort: Option<String>,
@@ -149,25 +150,29 @@ pub struct Selection {
     pub effort: Option<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Default, Deserialize)]
 pub struct Model {
     #[serde(skip)]
     pub provider: Option<String>,
-    #[serde(rename = "model")]
+    #[serde(rename = "model", alias = "slug")]
     pub name: String,
     #[serde(default)]
     pub description: String,
     #[serde(default)]
     hidden: bool,
-    #[serde(rename = "supportedReasoningEfforts", default)]
+    #[serde(
+        rename = "supportedReasoningEfforts",
+        alias = "supported_reasoning_levels",
+        default
+    )]
     pub efforts: Vec<Effort>,
-    #[serde(rename = "defaultReasoningEffort")]
+    #[serde(rename = "defaultReasoningEffort", alias = "default_reasoning_level")]
     pub default_effort: Option<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct Effort {
-    #[serde(rename = "reasoningEffort")]
+    #[serde(rename = "reasoningEffort", alias = "effort")]
     pub name: String,
     #[serde(default)]
     pub description: String,
@@ -178,6 +183,46 @@ pub struct Effort {
 struct ModelPage {
     data: Vec<Model>,
     next_cursor: Option<String>,
+}
+
+impl Model {
+    pub fn current(info: &SessionInfo) -> Self {
+        Self {
+            name: info.model.clone(),
+            provider: info.provider.clone(),
+            efforts: info
+                .effort
+                .iter()
+                .map(|level| Effort {
+                    name: level.clone(),
+                    description: String::new(),
+                })
+                .collect(),
+            ..Self::default()
+        }
+    }
+
+    pub fn picker_models(mut models: Vec<Self>, provider: Option<&str>) -> Vec<Self> {
+        if provider == Some(deepseek::ID) {
+            // A custom provider without a catalog can get Codex's bundled GPT list.
+            models.retain(|m| m.name.starts_with("deepseek-"));
+        } else if provider.is_none() {
+            // Before thread/start, these slugs use the same routing as -m.
+            models.retain(|m| !deepseek::is_model(&m.name));
+        }
+        for model in &mut models {
+            model.provider = provider.map(str::to_owned);
+        }
+        for model in deepseek::models() {
+            if !models
+                .iter()
+                .any(|m| m.provider == model.provider && m.name == model.name)
+            {
+                models.push(model);
+            }
+        }
+        models
+    }
 }
 
 struct Thread {
@@ -294,23 +339,24 @@ impl Session {
         if self.thread.deepseek.is_some() {
             return Ok(deepseek::models().collect());
         }
-        self.default_models().await
+        Self::default_models(&mut self.client, self.default_provider.as_deref()).await
     }
 
-    async fn default_models(&mut self) -> Result<Vec<Model>> {
+    async fn default_models(client: &mut Client, provider: Option<&str>) -> Result<Vec<Model>> {
         let mut models = Vec::new();
         let mut params = json!({});
-        if let Some(provider) = self.default_provider.as_deref() {
+        if let Some(provider) = provider {
             params["modelProvider"] = provider.into();
         }
         loop {
             let page: ModelPage =
-                serde_json::from_value(self.client.call("model/list", params.clone()).await?)
+                serde_json::from_value(client.call("model/list", params.clone()).await?)
                     .context("Invalid model list from Codex")?;
-            for mut model in page.data.into_iter().filter(|model| !model.hidden) {
-                model.provider = self.default_provider.clone();
-                models.push(model);
-            }
+            models.extend(
+                page.data
+                    .into_iter()
+                    .filter(|m| !m.hidden && !m.name.is_empty()),
+            );
             let Some(cursor) = page.next_cursor else {
                 return Ok(models);
             };
@@ -318,21 +364,15 @@ impl Session {
         }
     }
 
-    pub async fn models(&mut self) -> Result<Vec<Model>> {
-        let mut models = self.default_models().await?;
-        if self.default_provider.as_deref() == Some(deepseek::ID) {
-            // A custom provider without a catalog can get Codex's bundled GPT list.
-            models.retain(|m| m.name.starts_with("deepseek-"));
-        }
-        for model in deepseek::models() {
-            if !models
-                .iter()
-                .any(|m| m.provider == model.provider && m.name == model.name)
-            {
-                models.push(model);
-            }
-        }
-        Ok(models)
+    pub fn default_provider(&self) -> Option<&str> {
+        self.default_provider.as_deref()
+    }
+
+    // A separate client lets closing the picker cancel a slow refresh without
+    // leaving an outstanding RPC on the chat connection.
+    pub async fn fetch_models(cwd: PathBuf, provider: Option<String>) -> Result<Vec<Model>> {
+        let mut client = Client::start(&cwd, true).await?;
+        Self::default_models(&mut client, provider.as_deref()).await
     }
 
     pub async fn set_model(&mut self, selection: Selection, input: Option<&Secret>) -> Result<()> {
@@ -359,9 +399,8 @@ impl Session {
         self.needs_new_thread(selection) && self.history.needs_summary()
     }
 
-    pub async fn new_chat(&mut self) -> Result<()> {
-        let current = self.info().selection();
-        self.replace_thread(current, None, false).await?;
+    pub async fn new_chat(&mut self, selection: Selection, input: Option<&Secret>) -> Result<()> {
+        self.replace_thread(selection, input, false).await?;
         self.history = History::default();
         Ok(())
     }
@@ -640,7 +679,39 @@ impl Session {
 }
 
 impl SessionInfo {
-    fn selection(&self) -> Selection {
+    pub fn initial(
+        cwd: PathBuf,
+        model: Option<String>,
+        effort: Option<String>,
+        permissions: Option<Permissions>,
+    ) -> Self {
+        let provider = model
+            .as_deref()
+            .is_some_and(deepseek::is_model)
+            .then(|| deepseek::ID.to_owned());
+        // An empty name stands for the inherited model until thread/start resolves it.
+        Self {
+            cwd,
+            model: model.unwrap_or_default(),
+            provider,
+            effort,
+            permissions,
+        }
+    }
+
+    pub async fn start(&self, key: Option<&Secret>) -> Result<Session> {
+        Session::start(
+            self.cwd.clone(),
+            (!self.model.is_empty()).then(|| self.model.clone()),
+            self.effort.clone(),
+            self.permissions,
+            true,
+            key,
+        )
+        .await
+    }
+
+    pub fn selection(&self) -> Selection {
         Selection {
             provider: self.provider.clone(),
             model: self.model.clone(),

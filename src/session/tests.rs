@@ -287,7 +287,10 @@ echo '{"id":14,"result":{"turn":{"id":"3"}}}'
         .await
         .unwrap_err();
     assert!(error.to_string().contains("text only"));
-    let models = session.models().await.unwrap();
+    let models = Session::default_models(&mut session.client, session.default_provider.as_deref())
+        .await
+        .unwrap();
+    let models = Model::picker_models(models, session.default_provider());
     assert_eq!(
         models.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(),
         ["gpt", "deepseek-flash", "deepseek-v4-pro"]
@@ -402,10 +405,18 @@ echo '{"id":6,"result":{"turn":{"id":"t"}}}'
     session.history.begin("private".into());
     session.history.finish("old answer");
     session.history.save_summary(Some("old summary".into()));
-    assert!(session.new_chat().await.is_err());
+    assert!(
+        session
+            .new_chat(session.info().selection(), None)
+            .await
+            .is_err()
+    );
     assert_eq!(session.thread.id, "a");
     assert_eq!(session.history.items().len(), 3);
-    session.new_chat().await.unwrap();
+    session
+        .new_chat(session.info().selection(), None)
+        .await
+        .unwrap();
     assert!(session.history.items().is_empty());
     session.start_turn("fresh question".into()).await.unwrap();
     session.shutdown().await.unwrap();
@@ -506,7 +517,10 @@ echo '{"id":7,"result":{}}'
     );
     assert_eq!(session.info().permissions, Some(Permissions::Workspace));
     assert_eq!(session.history.items().len(), 2);
-    session.new_chat().await.unwrap();
+    session
+        .new_chat(session.info().selection(), None)
+        .await
+        .unwrap();
     assert_eq!(session.info().permissions, Some(Permissions::Workspace));
     session.shutdown().await.unwrap();
 
@@ -569,7 +583,10 @@ echo '{"id":4,"result":{}}'
         "threadSettings":{"model":"gpt","sandboxPolicy":{"type":"dangerFullAccess"},"approvalPolicy":"never"}
     }), None).unwrap();
     assert_eq!(session.info().permissions, Some(Permissions::AllowAll));
-    session.new_chat().await.unwrap();
+    session
+        .new_chat(session.info().selection(), None)
+        .await
+        .unwrap();
     assert_eq!(session.info().permissions, Some(Permissions::ReadOnly));
     session.shutdown().await.unwrap();
     assert_eq!(requests(&dir)[4]["method"], "thread/unsubscribe");

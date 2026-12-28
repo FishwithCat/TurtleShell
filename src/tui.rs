@@ -17,7 +17,7 @@ use crossterm::event::{
 use crossterm::execute;
 use futures_util::{StreamExt, TryStreamExt};
 use ratatui::{
-    DefaultTerminal, Frame,
+    Frame,
     buffer::Buffer,
     layout::{Constraint, Layout, Margin, Position, Rect},
     style::{Color, Style, Stylize},
@@ -82,7 +82,7 @@ pub fn read_hidden_line() -> Result<String> {
 
 // Keep secret input separate from chat drafts, history and debug-printable actions.
 async fn request_key(
-    terminal: &mut DefaultTerminal,
+    terminal: &mut ratatui::Terminal<impl ratatui::backend::Backend>,
     events: &mut (impl futures_util::Stream<Item = std::io::Result<Event>> + Unpin),
 ) -> Result<Option<Secret>> {
     let mut value = Secret::default();
@@ -121,9 +121,7 @@ async fn request_key(
     }
 }
 
-pub async fn run<F: Future<Output = Result<Session>>>(
-    start: impl Fn(Option<Secret>) -> F,
-) -> Result<()> {
+pub async fn run(info: SessionInfo) -> Result<()> {
     let mut connected = None;
     let result = async {
         let mut terminal = ratatui::try_init()?;
@@ -134,7 +132,7 @@ pub async fn run<F: Future<Output = Result<Session>>>(
             stdout(),
             PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
         )?;
-        let result = chat_loop(&mut terminal, start, &mut connected).await;
+        let result = chat_loop(&mut terminal, terminal_events(), info, &mut connected).await;
         #[cfg(unix)]
         execute!(stdout(), PopKeyboardEnhancementFlags)?;
         result
@@ -152,13 +150,9 @@ pub async fn run<F: Future<Output = Result<Session>>>(
     shutdown.context("Failed to close the Codex session")
 }
 
-async fn chat_loop<F: Future<Output = Result<Session>>>(
-    terminal: &mut DefaultTerminal,
-    start: impl Fn(Option<Secret>) -> F,
-    connected: &mut Option<Session>,
-) -> Result<()> {
+fn terminal_events() -> impl futures_util::Stream<Item = std::io::Result<Event>> + Unpin {
     // Mouse capture also reports every pointer movement. Ignore motion without a button.
-    let mut events = EventStream::new().try_filter(|event| {
+    EventStream::new().try_filter(|event| {
         ready(match event {
             Event::Mouse(mouse) => {
                 wheel_key(mouse.kind).is_some()
@@ -171,36 +165,28 @@ async fn chat_loop<F: Future<Output = Result<Session>>>(
             }
             _ => true,
         })
-    });
-    let mut chat = Chat::default();
-    let mut input = None;
-    let mut action = Action::None;
-    let session = loop {
-        let Some((result, queued)) = chat
-            .wait_for_chat(terminal, &mut events, start(input), action, false)
-            .await?
-        else {
-            return Ok(());
-        };
-        action = queued;
-        match result {
-            Err(err) if err.is::<MissingKey>() => {
-                input = request_key(terminal, &mut events).await?;
-                if input.is_none() {
-                    return Ok(());
-                }
-            }
-            result => break connected.insert(result?),
-        }
-    };
+    })
+}
 
+async fn chat_loop(
+    terminal: &mut ratatui::Terminal<impl ratatui::backend::Backend>,
+    mut events: impl futures_util::Stream<Item = std::io::Result<Event>> + Unpin,
+    mut info: SessionInfo,
+    connected: &mut Option<Session>,
+) -> Result<()> {
+    let mut chat = Chat::default();
+    let mut action = Action::None;
+    let mut catalog = model_picker::Catalog::default();
     let mut reveal_tasks = tokio::task::JoinSet::new();
-    let mut changes = std::pin::pin!(crate::diff::watch(session.info().cwd.clone()));
+    let mut changes = std::pin::pin!(crate::diff::watch(info.cwd.clone()));
+    // Until the first send, info holds only local options. Later a selection
+    // can still differ from the live thread until the next send or /new.
+    let mut pending_model = false;
     loop {
         match action {
             Action::Quit => return Ok(()),
             Action::Reveal(path) => {
-                let cwd = session.info().cwd.clone();
+                let cwd = info.cwd.clone();
                 reveal_tasks.spawn_blocking(move || paths::reveal(&cwd, path));
             }
             Action::Copy(text) => {
@@ -210,7 +196,7 @@ async fn chat_loop<F: Future<Output = Result<Session>>>(
                 }
             }
             Action::Cancel => {
-                if let Some(id) = &chat.turn_id {
+                if let (Some(id), Some(session)) = (&chat.turn_id, connected.as_mut()) {
                     match session.interrupt(id).await {
                         Ok(()) => chat.status = STOPPING.into(),
                         Err(error) => chat.error(error),
@@ -218,67 +204,76 @@ async fn chat_loop<F: Future<Output = Result<Session>>>(
                 }
             }
             Action::PasteImage => chat.paste_image().await,
-            Action::Send => {
-                if let Err(error) = chat.send(session).await {
+            Action::New if connected.is_none() => {
+                chat = Chat {
+                    diff: mem::take(&mut chat.diff),
+                    ..Chat::default()
+                };
+            }
+            Action::Send if connected.is_some() && !pending_model => {
+                if let Err(error) = chat.send(connected.as_mut().unwrap()).await {
                     chat.error(error);
                 }
             }
-            Action::ChooseModel => {
-                let models = session.models().await;
-                match models.and_then(|models| ModelPicker::new(models, session.info())) {
-                    Ok(picker) => chat.picker = Some(Picker::Model(picker)),
-                    Err(error) => chat.error(error),
+            Action::New | Action::Send => {
+                let wait = match connected {
+                    None => Wait::Connect,
+                    Some(_) if action == Action::New => Wait::New,
+                    Some(s) if s.will_summarize(&info.selection()) => Wait::Summarize,
+                    Some(_) => Wait::Switch,
+                };
+                action = chat
+                    .prepare_chat(terminal, &mut events, wait, async |key| match connected {
+                        Some(session) if wait == Wait::New => {
+                            session.new_chat(info.selection(), key.as_ref()).await
+                        }
+                        Some(session) => session.set_model(info.selection(), key.as_ref()).await,
+                        None => {
+                            *connected = Some(info.start(key.as_ref()).await?);
+                            Ok(())
+                        }
+                    })
+                    .await?;
+                if let Some(session) = connected {
+                    info = session.info().clone();
+                    pending_model = false;
                 }
+                continue;
             }
+            Action::ChooseModel => match catalog.open(&info, connected.as_ref()) {
+                Ok(picker) => chat.picker = Some(Picker::Model(picker)),
+                Err(error) => chat.error(error),
+            },
             Action::ChoosePermissions => {
                 chat.picker = Some(Picker::Permissions(
-                    session.info().permissions.unwrap_or(Permissions::ReadOnly),
+                    info.permissions.unwrap_or(Permissions::ReadOnly),
                 ));
             }
             Action::CyclePermissions => {
-                action =
-                    Action::ApplyPermissions(Permissions::next_after(session.info().permissions));
+                action = Action::ApplyPermissions(Permissions::next_after(info.permissions));
                 continue;
             }
             Action::ApplyPermissions(mode) => {
-                if let Err(error) = session.set_permissions(mode).await {
+                if let Some(session) = connected
+                    && let Err(error) = session.set_permissions(mode).await
+                {
                     chat.error(error);
+                } else {
+                    info.permissions = Some(mode);
                 }
             }
             Action::ApplyModel(selection) => {
-                if session.will_summarize(&selection) {
-                    terminal.draw(|frame| {
-                        chat.draw(frame, session.info(), None);
-                        if let Some([_, footer]) = Chat::chat_area(frame) {
-                            frame.render_widget(ratatui::widgets::Clear, footer);
-                            frame.render_widget(
-                                "● Summarizing older turns before switching…".fg(T.accent),
-                                footer,
-                            );
-                        }
-                    })?;
-                }
-                let result = session.set_model(selection.clone(), None).await;
-                match result {
-                    Err(error) if error.is::<MissingKey>() => {
-                        if let Some(key) = request_key(terminal, &mut events).await?
-                            && let Err(error) = session.set_model(selection, Some(&key)).await
-                        {
-                            chat.error(error);
-                        }
-                    }
-                    Err(error) => chat.error(error),
-                    Ok(()) => {}
-                }
-            }
-            Action::New => {
-                action = chat
-                    .new_chat(terminal, &mut events, session.new_chat())
-                    .await?;
-                continue;
+                pending_model = connected
+                    .as_ref()
+                    .is_some_and(|s| s.info().selection() != selection);
+                info.model = selection.model;
+                info.provider = selection.provider;
+                info.effort = selection.effort;
             }
             Action::Respond(id, response) => {
-                if let Err(error) = session.respond(id, response).await {
+                if let Some(session) = connected
+                    && let Err(error) = session.respond(id, response).await
+                {
                     chat.error(error);
                 }
             }
@@ -295,7 +290,7 @@ async fn chat_loop<F: Future<Output = Result<Session>>>(
                 {
                     snapshot = None;
                 }
-                chat.draw(frame, session.info(), snapshot.as_ref());
+                chat.draw(frame, &info, snapshot.as_ref());
             })?;
             if let Some(copy) = chat.selection.take_pending_copy() {
                 break copy;
@@ -315,9 +310,32 @@ async fn chat_loop<F: Future<Output = Result<Session>>>(
                     chat.diff.update(result);
                     break Action::None;
                 }
-                event = session.next_event() => {
+                models = async {
+                    if let Some(Picker::Model(picker)) = &mut chat.picker
+                        && let Some(refresh) = &mut picker.refresh {
+                        return refresh.await;
+                    }
+                    std::future::pending().await
+                } => {
+                    if let Some(Picker::Model(picker)) = &mut chat.picker {
+                        catalog.refreshed(picker, &info, connected.as_ref(), models);
+                    }
+                    break Action::None;
+                }
+                event = async {
+                    match connected.as_mut() {
+                        Some(session) => session.next_event().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    let session = connected.as_mut().unwrap();
                     if let Some(update) = session.handle_event(event?, chat.turn_id.as_deref()).await? {
                         chat.update(update);
+                    }
+                    if pending_model {
+                        info.permissions = session.info().permissions;
+                    } else if &info != session.info() {
+                        info.clone_from(session.info());
                     }
                     break Action::None;
                 }
@@ -420,51 +438,92 @@ enum Action {
     Quit,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Wait {
+    Connect,
+    Switch,
+    Summarize,
+    New,
+}
+
 impl Chat {
-    async fn new_chat(
+    async fn prepare_chat(
+        &mut self,
+        terminal: &mut ratatui::Terminal<impl ratatui::backend::Backend>,
+        events: &mut (impl futures_util::Stream<Item = std::io::Result<Event>> + Unpin),
+        wait: Wait,
+        mut start: impl AsyncFnMut(Option<Secret>) -> Result<()>,
+    ) -> Result<Action> {
+        // Keep the previous conversation intact until /new succeeds.
+        let mut next = Chat::default();
+        let mut queued = if wait == Wait::New {
+            Action::None
+        } else {
+            Action::Send
+        };
+        let mut key = None;
+        loop {
+            let retry = key.is_some();
+            let view = if wait == Wait::New {
+                &mut next
+            } else {
+                &mut *self
+            };
+            let Some((result, action)) = view
+                .wait_for_chat(terminal, events, start(key), queued, wait)
+                .await?
+            else {
+                return Ok(Action::Quit);
+            };
+            queued = action;
+            match result {
+                Ok(()) => {
+                    if wait == Wait::New {
+                        next.diff = mem::take(&mut self.diff);
+                        *self = next;
+                    }
+                    return Ok(queued);
+                }
+                Err(err)
+                    if err.is::<MissingKey>()
+                        && !retry
+                        && (queued == Action::Send || wait == Wait::New) =>
+                {
+                    key = request_key(terminal, events).await?;
+                    if key.is_some() {
+                        continue;
+                    }
+                }
+                Err(err) if wait == Wait::New => {
+                    self.error(anyhow::anyhow!("Still in the previous chat. {err}"))
+                }
+                Err(err) => self.error(err),
+            }
+            // Never send a queued draft to the previous provider on failure.
+            if wait == Wait::New {
+                self.draft = next.draft;
+                self.slash = next.slash;
+            }
+            return Ok(Action::None);
+        }
+    }
+
+    async fn wait_for_chat(
         &mut self,
         terminal: &mut ratatui::Terminal<impl ratatui::backend::Backend>,
         events: &mut (impl futures_util::Stream<Item = std::io::Result<Event>> + Unpin),
         start: impl Future<Output = Result<()>>,
-    ) -> Result<Action> {
-        // Keep the old view intact until Codex commits the switch.
-        let mut next = Chat::default();
-        match next
-            .wait_for_chat(terminal, events, start, Action::None, true)
-            .await?
-        {
-            None => Ok(Action::Quit),
-            Some((Ok(()), queued)) => {
-                next.diff = mem::take(&mut self.diff);
-                *self = next;
-                Ok(queued)
-            }
-            Some((Err(error), _)) => {
-                // Never dispatch an action intended for the new thread on the old one.
-                self.draft = next.draft;
-                self.slash = next.slash;
-                self.error(anyhow::anyhow!("Still in the previous chat. {error}"));
-                Ok(Action::None)
-            }
-        }
-    }
-
-    async fn wait_for_chat<T>(
-        &mut self,
-        terminal: &mut ratatui::Terminal<impl ratatui::backend::Backend>,
-        events: &mut (impl futures_util::Stream<Item = std::io::Result<Event>> + Unpin),
-        start: impl Future<Output = T>,
         mut queued: Action,
-        new_chat: bool,
-    ) -> Result<Option<(T, Action)>> {
-        // Pin one request across redraws. Only quitting can drop it mid-RPC.
+        wait: Wait,
+    ) -> Result<Option<(Result<()>, Action)>> {
+        // Pin one request across redraws. Never cancel an RPC on a client we will reuse.
         let mut start = std::pin::pin!(start);
         self.busy_since = Some(Instant::now());
         // Avoid flashing a loading screen for fast switches. Input still wakes us immediately.
-        let mut draw = !new_chat;
+        let mut draw = false;
         loop {
             if draw {
-                terminal.draw(|frame| self.draw_connecting(frame, &queued, new_chat))?;
+                terminal.draw(|frame| self.draw_connecting(frame, &queued, wait))?;
             }
             draw = true;
             tokio::select! {
@@ -478,7 +537,12 @@ impl Chat {
                     queued = self.connecting_input(event, queued);
                     match queued {
                         Action::Quit => return Ok(None),
-                        Action::New if new_chat => queued = Action::None,
+                        Action::New if wait == Wait::New => queued = Action::None,
+                        Action::None if wait == Wait::Connect => {
+                            // No live RPC stream to preserve. Drop the candidate client immediately.
+                            self.busy_since = None;
+                            return Ok(Some((Ok(()), Action::None)));
+                        }
                         Action::PasteImage => {
                             self.paste_image().await;
                             queued = Action::None;
@@ -525,11 +589,12 @@ impl Chat {
         Some(Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).areas(area))
     }
 
-    fn draw_connecting(&mut self, frame: &mut Frame, queued: &Action, new_chat: bool) {
+    fn draw_connecting(&mut self, frame: &mut Frame, queued: &Action, wait: Wait) {
         let Some([body, footer]) = Self::chat_area(frame) else {
             return;
         };
         let history = self.draw_input(frame, body, 1);
+        self.draw_history(frame, history, false);
         if *queued == Action::None {
             self.draw_slash(frame, history);
         }
@@ -546,10 +611,11 @@ impl Chat {
             line.push_span(pending);
             line.push_span(" · Esc cancel · ");
         }
-        line.push_span(if new_chat {
-            "starting new chat…"
-        } else {
-            "connecting…"
+        line.push_span(match wait {
+            Wait::New => "starting new chat…",
+            Wait::Connect => "connecting…",
+            Wait::Switch => "switching model…",
+            Wait::Summarize => "summarizing older turns before switching…",
         });
         if elapsed.as_secs() > 0 {
             line.push_span(format!(" {}s", elapsed.as_secs()));
@@ -1036,7 +1102,11 @@ impl Chat {
         info: &SessionInfo,
         hidden_diff: bool,
     ) -> bool {
-        let mut model = Line::from(plain_text(&info.model).bold().fg(Color::Reset));
+        let mut model = Line::from(
+            plain_text(model_picker::model_label(&info.model))
+                .bold()
+                .fg(Color::Reset),
+        );
         let width = area.width as usize;
         let mut wrap_status = false;
         let elapsed = self.elapsed();
@@ -1639,7 +1709,7 @@ mod tests {
         }
         let mut terminal = Terminal::new(TestBackend::new(80, 12)).unwrap();
         terminal
-            .draw(|frame| chat.draw_connecting(frame, &action, false))
+            .draw(|frame| chat.draw_connecting(frame, &action, Wait::Connect))
             .unwrap();
         let screen: String = terminal
             .backend()
@@ -1663,8 +1733,79 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn startup_accepts_local_commands_and_deepseek_without_a_server() {
+        let mut terminal = Terminal::new(TestBackend::new(120, 22)).unwrap();
+        let mut connected = None;
+        let events = futures_util::stream::iter(
+            [
+                Event::Paste("/new".into()),
+                key(KeyCode::Enter),
+                Event::Paste("/permissions".into()),
+                key(KeyCode::Enter),
+                key(KeyCode::Down),
+                key(KeyCode::Enter),
+                Event::Paste("unsent".into()),
+                Event::Key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL)),
+                key(KeyCode::End),
+                key(KeyCode::Right),
+                key(KeyCode::Enter),
+                key(KeyCode::Esc),
+            ]
+            .map(Ok),
+        );
+        let info = SessionInfo::initial("/missing/path".into(), None, None, None);
+        chat_loop(&mut terminal, events, info, &mut connected)
+            .await
+            .unwrap();
+        assert!(connected.is_none());
+        let screen: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(screen.contains("unsent") && screen.contains("Workspace"));
+        assert!(screen.contains("deepseek-v4-pro max") && screen.contains("idle"));
+    }
+
+    #[tokio::test]
+    async fn escape_drops_slow_first_connection_and_keeps_the_draft() {
+        let mut terminal = Terminal::new(TestBackend::new(80, 12)).unwrap();
+        let mut chat = Chat::default();
+        chat.draft.insert("unsent");
+        let mut events = futures_util::stream::iter([Ok(key(KeyCode::Esc))]);
+        let action = chat
+            .prepare_chat(&mut terminal, &mut events, Wait::Connect, async |_| {
+                std::future::pending().await
+            })
+            .await
+            .unwrap();
+        assert_eq!(action, Action::None);
+        assert!(chat.busy_since.is_none());
+        assert_eq!(chat.draft.text, "unsent");
+    }
+
+    #[tokio::test]
+    async fn failed_switch_never_sends_the_draft_on_the_previous_thread() {
+        let mut terminal = Terminal::new(TestBackend::new(80, 12)).unwrap();
+        let mut chat = Chat::default();
+        chat.draft.insert("unsent");
+        let mut events = futures_util::stream::pending();
+        let action = chat
+            .prepare_chat(&mut terminal, &mut events, Wait::Switch, async |_| {
+                anyhow::bail!("refused")
+            })
+            .await
+            .unwrap();
+        assert_eq!(action, Action::None);
+        assert_eq!(chat.draft.text, "unsent");
+        assert!(render(&mut chat, 80, 12).join("").contains("refused"));
+    }
+
     #[test]
-    fn connecting_defers_the_picker_and_allows_immediate_exit() {
+    fn pending_thread_queues_picker_and_allows_immediate_exit() {
         let mut chat = Chat::default();
         let ctrl = |c| Event::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL));
         chat.draft.insert("draft");
@@ -2040,7 +2181,7 @@ mod tests {
         let mut terminal = Terminal::new(TestBackend::new(80, 12)).unwrap();
         let mut events = futures_util::stream::pending();
         let action = chat
-            .new_chat(&mut terminal, &mut events, ready(Ok(())))
+            .prepare_chat(&mut terminal, &mut events, Wait::New, async |_| Ok(()))
             .await
             .unwrap();
         assert_eq!(action, Action::None);
@@ -2070,7 +2211,7 @@ mod tests {
             })
             .chain(futures_util::stream::pending());
             let action = chat
-                .new_chat(&mut terminal, &mut events, async {
+                .prepare_chat(&mut terminal, &mut events, Wait::New, async |_| {
                     poll_fn(|_| {
                         if typed.get() {
                             Poll::Ready(())
