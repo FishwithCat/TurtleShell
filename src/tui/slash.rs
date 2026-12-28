@@ -93,14 +93,19 @@ impl Chat {
         Some(Action::None)
     }
 
-    pub(super) fn submit(&mut self) -> Action {
-        if let Some(command) = COMMANDS
+    pub(super) fn local_command(&self) -> Option<Action> {
+        let text = self.draft.text.trim();
+        COMMANDS
             .into_iter()
-            .find(|c| c.name == self.draft.text.trim())
-        {
+            .find(|c| c.name == text)
+            .map(|c| c.action)
+    }
+
+    pub(super) fn submit(&mut self) -> Action {
+        if let Some(action) = self.local_command() {
             self.draft = Default::default();
             self.slash = Menu::default();
-            command.action
+            action
         } else {
             Action::Send
         }

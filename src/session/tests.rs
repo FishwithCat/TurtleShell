@@ -2,7 +2,7 @@
 use super::*;
 use std::{fs, os::unix::fs::PermissionsExt};
 
-async fn connect(dir: &tempfile::TempDir, script: &str) -> Session {
+pub(crate) async fn connect(dir: &tempfile::TempDir, script: &str) -> Session {
     let exe = dir.path().join("codex");
     fs::write(
         &exe,
@@ -32,7 +32,7 @@ echo '{{"id":2,"result":{{"thread":{{"id":"a"}},"modelProvider":"openai","model"
         .unwrap()
 }
 
-fn requests(dir: &tempfile::TempDir) -> Vec<Value> {
+pub(crate) fn requests(dir: &tempfile::TempDir) -> Vec<Value> {
     fs::read_to_string(dir.path().join("requests"))
         .unwrap()
         .lines()
@@ -104,6 +104,94 @@ echo '{"id":4,"result":{"turn":{"id":"2"}}}'
         ])
     );
     assert_eq!(sent[4]["params"]["input"], json!([first]));
+}
+
+#[tokio::test]
+async fn steering_keeps_accepted_inputs_and_tool_results_in_one_exchange() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut session = connect(&dir, r#"
+receive
+echo '{"id":3,"result":{"turn":{"id":"t"}}}'
+echo '{"method":"item/completed","params":{"threadId":"a","turnId":"t","item":{"type":"commandExecution","id":"cmd","status":"completed","exitCode":0}}}'
+receive
+echo '{"method":"item/agentMessage/delta","params":{"threadId":"a","turnId":"t","itemId":"msg","delta":"ok"}}'
+echo '{"id":4,"result":{"turnId":"t"}}'
+receive
+echo '{"id":5,"result":{"turnId":"t"}}'
+receive
+echo '{"id":6,"result":{"turnId":"other"}}'
+receive
+echo '{"method":"item/completed","params":{"threadId":"a","turnId":"t","item":{"type":"agentMessage","id":"msg","text":"ok"}}}'
+echo '{"method":"turn/completed","params":{"threadId":"a","turn":{"id":"t","status":"completed"}}}'
+echo '{"id":7,"error":{"code":-32600,"message":"no active turn"}}'
+"#).await;
+    let id = session.start_turn("first".into()).await.unwrap();
+    let event = session.next_event().await.unwrap();
+    assert!(matches!(
+        session.handle_event(event, Some(&id)).await.unwrap(),
+        Some(Update::Activity { .. })
+    ));
+    session
+        .steer(&id, vec![Input::Text("看图".into()), Input::Image(b"png")])
+        .await
+        .unwrap();
+    let event = session.next_event().await.unwrap();
+    assert!(matches!(
+        session.handle_event(event, Some(&id)).await.unwrap(),
+        Some(Update::Delta { text, .. }) if text == "ok"
+    ));
+    session
+        .steer(&id, vec![Input::Text("again".into())])
+        .await
+        .unwrap();
+    assert!(
+        session
+            .steer(&id, vec![Input::Text("wrong".into())])
+            .await
+            .is_err()
+    );
+    let error = session
+        .steer(&id, vec![Input::Text("late".into())])
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("no active turn"));
+    assert!(session.history.is_empty());
+    let event = session.next_event().await.unwrap();
+    assert!(matches!(
+        session.handle_event(event, Some(&id)).await.unwrap(),
+        Some(Update::AgentMessage { .. })
+    ));
+    let event = session.next_event().await.unwrap();
+    assert!(matches!(
+        session.handle_event(event, Some(&id)).await.unwrap(),
+        Some(Update::Finished(Ok(answer))) if answer == "ok"
+    ));
+    let replay = session.history.items();
+    assert_eq!(replay.len(), 4);
+    for (item, text) in replay.iter().zip(["first", "看图[Image]", "again"]) {
+        assert_eq!(item["role"], "user");
+        assert_eq!(item["content"][0]["text"], text);
+    }
+    assert_eq!(
+        replay[3]["content"][0]["text"],
+        "[Prior tool results]\nCommand completed (exit 0)\n\nok"
+    );
+    session.shutdown().await.unwrap();
+
+    let sent = requests(&dir);
+    assert_eq!(sent.len(), 8);
+    for request in &sent[4..] {
+        assert_eq!(request["method"], "turn/steer");
+        assert_eq!(request["params"]["threadId"], "a");
+        assert_eq!(request["params"]["expectedTurnId"], "t");
+    }
+    assert_eq!(
+        sent[4]["params"]["input"],
+        json!([
+            {"type":"text","text":"看图","text_elements":[]},
+            {"type":"image","url":"data:image/png;base64,cG5n"}
+        ])
+    );
 }
 
 #[tokio::test]

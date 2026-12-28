@@ -23,6 +23,17 @@ pub enum RequestId {
     String(String),
 }
 
+#[derive(Debug)]
+pub struct NoActiveTurn;
+
+impl std::fmt::Display for NoActiveTurn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Codex turn/steer: no active turn to steer")
+    }
+}
+
+impl std::error::Error for NoActiveTurn {}
+
 pub struct Client {
     child: Child,
     pub interactive: bool,
@@ -209,6 +220,16 @@ impl Client {
                     "Unexpected response ID from Codex for {method}"
                 );
                 if let Some(error) = message.get("error") {
+                    // Only an explicit rejection is safe to retry as a new turn.
+                    if method == "turn/steer"
+                        && error["code"] == -32600
+                        && matches!(
+                            error["message"].as_str(),
+                            Some("no active turn to steer" | "no active turn")
+                        )
+                    {
+                        return Err(NoActiveTurn.into());
+                    }
                     bail!(
                         "Codex {method}: {}",
                         error["message"].as_str().unwrap_or("unknown error")

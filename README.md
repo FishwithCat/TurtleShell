@@ -23,7 +23,9 @@ tsh
 
 You can type while the footer shows `connecting…`. Press Enter to queue your message for delivery when Codex is ready. Esc cancels the queued message and returns to editing. Ctrl+C exits immediately during startup.
 
-Your messages start with `❯` on the terminal’s default background. The input field uses the same background, with a thin line above and below the draft. It grows from one to three lines as you type. Each agent message streams beside its own green `●`. Progress updates stay in the conversation when the final answer arrives. Chat highlights Markdown headings, bold text, file paths and inline code in replies. Fenced code blocks have their own background and basic syntax highlighting for common language tags. You can draft a follow-up while the agent works and send it once the turn ends. The agent keeps the conversation in memory until you start a new chat or exit.
+Your messages start with `❯` on the terminal’s default background. The input field uses the same background, with a thin line above and below the draft. It grows from one to three lines as you type. Each agent message streams beside its own green `●`. Progress updates stay in the conversation when the final answer arrives. Chat highlights Markdown headings, bold text, file paths and inline code in replies. Fenced code blocks have their own background and basic syntax highlighting for common language tags. The agent keeps the conversation in memory until you start a new chat or exit.
+
+**Press Enter while the agent works** to ask a follow-up or change direction in the same turn. You can do this more than once. The footer shows `Enter steer` when your draft is ready and space permits. If the turn ends just as you press Enter, TurtleShell automatically sends your message as a new turn. Other errors leave the draft in place.
 
 Drag with the left mouse button over chat history and **release to copy**. Use the wheel while dragging to select across screens. Press **Esc** during a drag to cancel it or after copying to clear the highlight. Clicks and whitespace-only selections leave the clipboard unchanged. Copying keeps line breaks and indentation, omits role icons, call status labels and code block borders, and rejoins lines wrapped by the terminal.
 
@@ -129,7 +131,7 @@ Use the mouse wheel or trackpad to scroll the pane under the pointer without cha
 | --- | --- |
 | `/` in an empty idle draft | Show command suggestions |
 | Tab | Complete a command when suggestions are open, otherwise switch between chat and the diff |
-| Enter in chat | Send your message |
+| Enter in chat | Start a turn or steer the active turn |
 | Ctrl+P in idle chat | Choose the model and reasoning effort |
 | Shift+Tab in idle chat | Cycle through permission levels without opening the picker |
 | `/permissions` in idle chat | Choose Read only, Workspace or Allow All |

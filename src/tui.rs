@@ -26,7 +26,7 @@ use crate::{
     Session, Update,
     credentials::{self, Secret},
     prompt::{Prompt, Reply},
-    rpc::RequestId,
+    rpc::{NoActiveTurn, RequestId},
     session::{MissingKey, Permissions, Selection, SessionInfo},
 };
 
@@ -217,10 +217,11 @@ async fn chat_loop<F: Future<Output = Result<Session>>>(
                 }
             }
             Action::PasteImage => chat.paste_image().await,
-            Action::Send => match session.start_turn_with_inputs(chat.draft.expanded()).await {
-                Ok(id) => chat.started(id),
-                Err(error) => chat.error(error),
-            },
+            Action::Send => {
+                if let Err(error) = chat.send(session).await {
+                    chat.error(error);
+                }
+            }
             Action::ChooseModel => {
                 let models = session.models().await;
                 match models.and_then(|models| ModelPicker::new(models, session.info())) {
@@ -614,6 +615,7 @@ impl Chat {
                     KeyCode::Up | KeyCode::Down | KeyCode::PageUp | KeyCode::PageDown => {
                         self.scroll_text(key.code)
                     }
+                    KeyCode::Enter if self.can_steer() => return Action::Send,
                     KeyCode::Enter
                         if self.turn_id.is_none() && !self.draft.text.trim().is_empty() =>
                     {
@@ -674,12 +676,68 @@ impl Chat {
         }
     }
 
+    fn can_steer(&self) -> bool {
+        // Keep local commands in the draft until they can run while idle.
+        self.turn_id.is_some()
+            && self.status != STOPPING
+            && !self.draft.text.trim().is_empty()
+            && self.local_command().is_none()
+    }
+
+    async fn send(&mut self, session: &mut Session) -> Result<()> {
+        if let Some(id) = &self.turn_id {
+            match session.steer(id, self.draft.expanded()).await {
+                Ok(()) => {
+                    self.sent();
+                    return Ok(());
+                }
+                Err(error) if error.is::<NoActiveTurn>() => {
+                    self.drain_finished_turn(session).await?
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        let id = session
+            .start_turn_with_inputs(self.draft.expanded())
+            .await?;
+        self.started(id);
+        Ok(())
+    }
+
+    async fn drain_finished_turn(&mut self, session: &mut Session) -> Result<()> {
+        // The last reply and completion can arrive on either side of the rejection.
+        // Process them under the old ID before turn/start resets the pending history.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        while let Some(id) = self.turn_id.as_deref() {
+            let Ok(event) = tokio::time::timeout_at(deadline, session.next_event()).await else {
+                // Codex already confirmed the turn ended, even if the notification is missing.
+                self.finish_turn();
+                break;
+            };
+            if let Some(update) = session.handle_event(event?, Some(id)).await? {
+                self.update(update);
+            }
+        }
+        Ok(())
+    }
+
+    fn finish_turn(&mut self) {
+        self.turn_id = None;
+        self.busy_since = None;
+        self.status.clear();
+        self.messages.finish();
+    }
+
     fn started(&mut self, id: String) {
+        self.turn_id = Some(id);
+        self.busy_since = Some(Instant::now());
+        self.sent();
+    }
+
+    fn sent(&mut self) {
         self.messages
             .push(Role::User, mem::take(&mut self.draft).text);
         self.slash = Default::default();
-        self.turn_id = Some(id);
-        self.busy_since = Some(Instant::now());
         self.scroll = self.bottom;
     }
 
@@ -707,7 +765,11 @@ impl Chat {
                 activity,
                 state,
             } => self.messages.activity(item_id, activity, state),
-            Update::Status(message) => self.status = message,
+            Update::Status(message) => {
+                if self.status != STOPPING {
+                    self.status = message;
+                }
+            }
             Update::Prompt(prompt) => self.prompts.push_back(prompt),
             Update::Resolved(id) => {
                 if self.prompts.front().is_some_and(|p| p.id == id) {
@@ -716,10 +778,7 @@ impl Chat {
                 self.prompts.retain(|p| p.id != id);
             }
             Update::Finished(result) => {
-                self.turn_id = None;
-                self.busy_since = None;
-                self.status.clear();
-                self.messages.finish();
+                self.finish_turn();
                 if let Err(error) = result {
                     self.error(error);
                 }
@@ -1056,6 +1115,9 @@ impl Chat {
             }
             if hidden_diff {
                 push("Tab", &self.diff.file_count());
+            }
+            if self.can_steer() {
+                push("Enter", "steer");
             }
         }
         actions
@@ -2253,10 +2315,11 @@ mod tests {
     }
 
     #[test]
-    fn agent_items_stream_independently_and_preserve_the_follow_up() {
+    fn steering_keeps_the_timer_and_open_streams_on_the_same_turn() {
         let mut chat = Chat::default();
         chat.draft.insert("first question");
         chat.started("turn1".into());
+        let start = chat.busy_since;
         for (item, text) in [("progress", "checking"), ("answer", "a"), ("answer", "b")] {
             chat.update(Update::Delta {
                 item_id: item.into(),
@@ -2266,6 +2329,16 @@ mod tests {
         let screen = render(&mut chat, 80, 18);
         assert_eq!(screen[2].trim(), "● checking");
         assert_eq!(screen[4].trim(), "● ab");
+        chat.draft.insert("follow-up");
+        assert!(render(&mut chat, 80, 18)[17].contains("Enter steer"));
+        assert_eq!(chat.handle(key(KeyCode::Enter)), Action::Send);
+        assert_eq!(chat.draft.text, "follow-up");
+        chat.sent();
+        assert!(chat.draft.text.is_empty());
+        assert_eq!(chat.busy_since, start);
+        assert_eq!(chat.turn_id.as_deref(), Some("turn1"));
+        assert!(chat.messages.streaming());
+        assert_eq!(chat.handle(key(KeyCode::Enter)), Action::None);
         chat.update(Update::AgentMessage {
             item_id: Some("progress".into()),
             text: "checked".into(),
@@ -2274,16 +2347,103 @@ mod tests {
             item_id: Some("answer".into()),
             text: "abc".into(),
         });
-        chat.draft.insert("follow-up");
-        assert_eq!(chat.handle(key(KeyCode::Enter)), Action::None);
+        chat.draft.insert("next question");
+        assert_eq!(chat.handle(key(KeyCode::Enter)), Action::Send);
+        chat.error(anyhow::anyhow!("unsupported input"));
         chat.update(Update::Finished(Ok("abc".into())));
         let screen = render(&mut chat, 80, 18);
         assert_eq!(screen[0].trim(), "❯ first question");
         assert_eq!(screen[2].trim(), "● checked");
         assert_eq!(screen[4].trim(), "● abc");
+        assert_eq!(screen[6].trim(), "❯ follow-up");
+        assert_eq!(screen[8].trim(), "! unsupported input");
         assert_eq!(screen.join("\n").matches('●').count(), 2);
-        assert_eq!(chat.draft.text, "follow-up");
+        assert_eq!(chat.draft.text, "next question");
         assert_eq!(chat.handle(key(KeyCode::Enter)), Action::Send);
+    }
+
+    #[test]
+    fn steering_skips_local_commands_blank_input_and_stopping_turns() {
+        let mut chat = Chat::default();
+        chat.started("turn".into());
+        for text in ["  ", " /new ", "/model", "/effort", "/permissions"] {
+            chat.draft.insert(text);
+            assert_eq!(chat.handle(key(KeyCode::Enter)), Action::None);
+            assert_eq!(chat.draft.text, text);
+            assert!(!render(&mut chat, 80, 12)[11].contains("Enter steer"));
+            chat.draft = Draft::default();
+        }
+        chat.draft.insert("/tmp/file");
+        assert_eq!(chat.handle(key(KeyCode::Enter)), Action::Send);
+        chat.sent();
+        chat.draft.paste_image(vec![1]);
+        assert_eq!(chat.handle(key(KeyCode::Enter)), Action::Send);
+        chat.update(Update::Status(STOPPING.into()));
+        chat.update(Update::Status("retrying".into()));
+        assert_eq!(chat.handle(key(KeyCode::Enter)), Action::None);
+        assert!(!render(&mut chat, 80, 12)[11].contains("Enter steer"));
+        chat.update(Update::Finished(Err(anyhow::anyhow!("interrupted"))));
+        assert!(matches!(
+            chat.draft.expanded().as_slice(),
+            [Input::Image([1])]
+        ));
+        assert_eq!(chat.handle(key(KeyCode::Enter)), Action::Send);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn one_enter_starts_a_new_turn_only_when_steering_loses_the_race() {
+        use crate::session::tests::{connect, requests};
+
+        for order in ["finish; reject", "reject; finish"] {
+            let dir = tempfile::tempdir().unwrap();
+            let script = r#"
+finish() {
+    echo '{"method":"item/completed","params":{"threadId":"a","turnId":"old","item":{"type":"agentMessage","id":"msg","text":"old reply"}}}'
+    echo '{"method":"turn/completed","params":{"threadId":"a","turn":{"id":"old","status":"completed"}}}'
+}
+reject() {
+    echo '{"id":4,"error":{"code":-32600,"message":"no active turn to steer"}}'
+}
+receive
+echo '{"id":3,"result":{"turn":{"id":"old"}}}'
+receive
+ORDER
+receive
+echo '{"id":5,"result":{"turn":{"id":"new"}}}'
+receive
+echo '{"id":6,"error":{"code":-32600,"message":"turn id mismatch"}}'
+"#.replace("ORDER", order);
+            let mut session = connect(&dir, &script).await;
+            let mut chat = Chat::default();
+            chat.draft.insert("first");
+            chat.send(&mut session).await.unwrap();
+            chat.draft.insert("follow-up");
+            chat.draft.paste_image(vec![1]);
+            assert_eq!(chat.handle(key(KeyCode::Enter)), Action::Send);
+            chat.send(&mut session).await.unwrap();
+            assert_eq!(chat.turn_id.as_deref(), Some("new"));
+            assert!(chat.draft.expanded().is_empty());
+            let screen = render(&mut chat, 80, 18);
+            assert_eq!(screen[2].trim(), "● old reply");
+            assert_eq!(screen[4].trim(), "❯ follow-up[Image]");
+            assert!(!screen.join("\n").contains('!'));
+
+            chat.draft.insert("keep me");
+            let error = chat.send(&mut session).await.unwrap_err();
+            assert!(error.to_string().contains("turn id mismatch"));
+            assert_eq!(chat.draft.text, "keep me");
+            assert_eq!(chat.turn_id.as_deref(), Some("new"));
+            session.shutdown().await.unwrap();
+            let sent = requests(&dir);
+            assert_eq!(sent.len(), 7);
+            assert_eq!(sent[4]["method"], "turn/steer");
+            assert_eq!(sent[4]["params"]["expectedTurnId"], "old");
+            assert_eq!(sent[5]["method"], "turn/start");
+            assert_eq!(sent[5]["params"]["input"], sent[4]["params"]["input"]);
+            assert!(sent[5]["params"].get("expectedTurnId").is_none());
+            assert_eq!(sent[6]["params"]["expectedTurnId"], "new");
+        }
     }
 
     #[test]

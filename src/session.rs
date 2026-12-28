@@ -15,7 +15,7 @@ mod deepseek;
 pub use deepseek::MissingKey;
 mod history;
 #[cfg(all(test, unix))]
-mod tests;
+pub(crate) mod tests;
 use history::History;
 
 pub enum Input<'a> {
@@ -431,6 +431,28 @@ impl Session {
     }
 
     pub async fn start_turn_with_inputs(&mut self, parts: Vec<Input<'_>>) -> Result<String> {
+        let (params, history) = self.turn_input(parts)?;
+        let response = self.client.call("turn/start", params).await?;
+        let id = field(&response["turn"], "id")?.to_owned();
+        self.answer = None;
+        self.history.begin(history);
+        Ok(id)
+    }
+
+    pub async fn steer(&mut self, turn_id: &str, parts: Vec<Input<'_>>) -> Result<()> {
+        let (mut params, history) = self.turn_input(parts)?;
+        // The turn may have ended while Enter was waiting in the terminal queue.
+        params["expectedTurnId"] = turn_id.into();
+        let response = self.client.call("turn/steer", params).await?;
+        ensure!(
+            field(&response, "turnId")? == turn_id,
+            "Codex acknowledged a different turn for the follow-up."
+        );
+        self.history.steer(history);
+        Ok(())
+    }
+
+    fn turn_input(&self, parts: Vec<Input<'_>>) -> Result<(Value, String)> {
         let mut input = Vec::with_capacity(parts.len());
         let mut history = String::new();
         for part in parts {
@@ -456,11 +478,7 @@ impl Session {
         }
         let mut params = json!({"threadId": self.thread.id});
         params["input"] = Value::Array(input);
-        let response = self.client.call("turn/start", params).await?;
-        let id = field(&response["turn"], "id")?.to_owned();
-        self.answer = None;
-        self.history.begin(history);
-        Ok(id)
+        Ok((params, history))
     }
 
     pub async fn interrupt(&mut self, turn_id: &str) -> Result<()> {
