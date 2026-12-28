@@ -25,7 +25,7 @@ Chat opens locally. You can edit a draft, inspect the Git diff and choose a mode
 
 Press **Enter** to send a message. For a new line, press **Shift+Enter** or **Alt+Enter**. If your terminal sends these as plain Enter, use **Ctrl+J**. The input field grows to fit up to ten lines, depending on terminal height, then scrolls with the cursor. Use **↑ / ↓** to move between lines, including automatically wrapped lines.
 
-Your messages start with `❯` on the terminal’s default background. The input field uses the same background, with a thin line above and below the draft. Each agent message streams beside its own green `●`. Progress updates stay in the conversation when the final answer arrives. Chat highlights Markdown headings, bold text, file paths and inline code in replies. Fenced code blocks have their own background and basic syntax highlighting for common language tags. The agent keeps the conversation in memory until you start a new chat or exit.
+Your messages start with `❯` on the terminal’s default background. The input field uses the same background, with a thin line above and below the draft. Each agent message streams beside its own green `●`. Progress updates stay in the conversation when the final answer arrives. Chat highlights Markdown headings, bold text, file paths and inline code in replies. Fenced code blocks have their own background and basic syntax highlighting for common language tags. Codex saves interactive chats locally so you can continue them after exiting TurtleShell.
 
 **Press Enter while the agent works** to ask a follow-up or change direction in the same turn. You can do this more than once. The footer shows `Enter steer` when your draft is ready and space permits. If the turn ends just as you press Enter, TurtleShell automatically sends your message as a new turn. Other errors leave the draft in place.
 
@@ -43,7 +43,9 @@ Copy an image or take a screenshot to the clipboard, then press **Ctrl+V** in ch
 
 Relative paths in chat start in the directory where you launched `tsh`. Git diff paths start at the worktree root. Use backticks or Markdown links for paths with spaces. URLs, fenced code blocks and pasted `[Image]` labels stay as text.
 
-Type **`/new`** on its own while idle to start a fresh chat. This clears the conversation and its summary once the new thread is ready. Your provider, model, reasoning effort, working directory and Git changes stay in place.
+Type **`/resume`** while idle, even before sending your first message, to see other saved Codex chats from the current directory, most recently updated first. Use **↑ / ↓** to select a conversation, **Enter** to continue it or **Esc** to cancel. TurtleShell restores the conversation and requests its saved provider, model and reasoning effort when available. Explicit permission choices for this run still apply. If loading fails, your current chat stays open.
+
+Type **`/new`** on its own while idle to start a fresh chat. This clears the conversation and its summary from the screen once the new thread is ready. The previous chat remains available through `/resume`. Your provider, model, reasoning effort, working directory and Git changes stay in place.
 
 While the footer shows `starting new chat…`, you can type your next message. Press **Enter** to queue it for the new chat or **Esc** to return a queued message to editing. If the new chat fails to start, TurtleShell restores the previous conversation and keeps your draft unsent.
 
@@ -94,7 +96,7 @@ An existing `[model_providers.deepseek]` configuration can supply its own endpoi
 
 ### Switching providers
 
-**Switches share context automatically.** When you send the next message after selecting a different provider, TurtleShell creates a fresh temporary thread and imports your chat history. The selected provider receives that context with your message. Use `/new` before sending if you want to start without earlier context. If the switch fails, the previous chat stays active and your draft remains unsent.
+**Switches share context automatically.** When you send the next message after selecting a different provider, TurtleShell creates a separate saved thread and imports your chat history. The selected provider receives that context with your message. Use `/new` before sending if you want to start without earlier context. If the switch fails, the previous chat stays active and your draft remains unsent.
 
 The portable history includes completed questions, final replies and brief tool results such as exit codes, file paths and MCP tool names. These can contain private code or data. Pasted images appear as `[Image]` labels in portable history. Paste them again if the new provider needs to see them. TurtleShell skips raw tool payloads, approval replies, unfinished turns and internal reasoning.
 
@@ -141,6 +143,7 @@ Use the mouse wheel or trackpad to scroll the pane under the pointer without cha
 | Ctrl+P in idle chat | Choose the model and reasoning effort |
 | Shift+Tab in idle chat | Cycle through permission levels without opening the picker |
 | `/permissions` in idle chat | Choose Read only, Workspace or Allow All |
+| `/resume` in idle chat | Continue a saved conversation in the current directory |
 | `/new` in idle chat | Start a fresh conversation with the selected model |
 | Shift+Enter, Alt+Enter or Ctrl+J in chat | Insert a newline without sending |
 | Ctrl+V in chat | Paste an image from the local clipboard |
@@ -186,7 +189,7 @@ tsh --permissions workspace
 tsh --allow-all
 ```
 
-Without an option, TurtleShell uses the permissions supplied by Codex. A selection lasts for this run, including `/new` and provider switches. It leaves your Codex configuration unchanged. **Use Allow All only for trusted tasks.** Managed policies still apply. TurtleShell never automatically answers questions, forms or identity checks.
+Without an option, TurtleShell uses the permissions supplied by Codex. A selection lasts for this run, including `/new`, `/resume` and provider switches. It leaves your Codex configuration unchanged. **Use Allow All only for trusted tasks.** Managed policies still apply. TurtleShell never automatically answers questions, forms or identity checks.
 
 TurtleShell uses the tools offered by the local Codex CLI for your model, account, and configuration. These can include shell commands, patches, web search, image tools, skills, plugins, apps, MCP servers, and subagents. Codex applies its project trust, hooks, sandbox, and approval policies. The single-line footer shows the status and working directory on the left and the model and configured reasoning effort on the right. Your home directory appears as `~`. Long paths shorten from the left. The footer reserves space for actions such as `Esc cancel` before the model, path and provider.
 
@@ -195,7 +198,8 @@ TurtleShell uses the tools offered by the local Codex CLI for your model, accoun
 - In chat, review the request with Page Up and Page Down. Type `y` and press Enter to approve once. Press Enter on an empty reply or Esc to decline. Separate permission grants last for the current turn. Your chat draft stays intact.
 - For questions, enter an option number or type an answer. For an MCP form with fields, enter a JSON object matching the displayed schema.
 - For a single prompt, requests appear on standard error when standard input and standard error are both terminals. Otherwise TurtleShell declines requests that require input and lets Codex continue. Only the final answer goes to standard output.
-- Sessions are ephemeral. Chat shows model errors in the conversation. Single prompts report blank input and model errors on standard error and exit with a nonzero status.
+- Codex stores interactive chats in its local history. Single prompts and temporary summary requests remain ephemeral. Chats from earlier versions that used ephemeral threads cannot be recovered.
+- Chat shows model errors in the conversation. Single prompts report blank input and model errors on standard error and exit with a nonzero status.
 
 ## Development
 

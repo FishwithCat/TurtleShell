@@ -2,7 +2,7 @@
 use super::*;
 use std::{fs, os::unix::fs::PermissionsExt};
 
-pub(crate) async fn connect(dir: &tempfile::TempDir, script: &str) -> Session {
+pub(super) async fn client(dir: &tempfile::TempDir, script: &str) -> Client {
     let exe = dir.path().join("codex");
     fs::write(
         &exe,
@@ -16,20 +16,34 @@ receive() {{
 receive
 echo '{{"id":1,"result":{{}}}}'
 receive
-receive
-echo '{{"id":2,"result":{{"thread":{{"id":"a"}},"modelProvider":"openai","model":"gpt"}}}}'
 {script}
 "#
         ),
     )
     .unwrap();
     fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
-    let client = Client::launch(exe, dir.path(), true, None, None)
-        .await
-        .unwrap();
-    Session::connect(client, dir.path().into(), None, None, None)
+    Client::launch(exe, dir.path(), true, None, None)
         .await
         .unwrap()
+}
+
+pub(crate) async fn connect(dir: &tempfile::TempDir, script: &str) -> Session {
+    let client = client(
+        dir,
+        &format!(
+            r#"
+receive
+echo '{{"id":2,"result":{{"thread":{{"id":"a"}},"modelProvider":"openai","model":"gpt"}}}}'
+{script}
+"#
+        ),
+    )
+    .await;
+    let info = SessionInfo::initial(dir.path().into(), None, None, None);
+    Session::connect(client, &info, Open::Chat, None)
+        .await
+        .unwrap()
+        .0
 }
 
 pub(crate) fn requests(dir: &tempfile::TempDir) -> Vec<Value> {
@@ -311,7 +325,7 @@ echo '{"id":14,"result":{"turn":{"id":"3"}}}'
 
     let r = requests(&dir);
     assert_eq!(r[5]["params"]["modelProvider"], "deepseek");
-    assert_eq!(r[5]["params"]["ephemeral"], true);
+    assert_eq!(r[5]["params"]["ephemeral"], false);
     assert!(r[5]["params"]["config"].get("model_providers").is_none());
     assert_eq!(r[6]["method"], "thread/inject_items");
     assert_eq!(r[6]["params"]["threadId"], "b");
@@ -421,7 +435,9 @@ echo '{"id":6,"result":{"turn":{"id":"t"}}}'
     session.start_turn("fresh question".into()).await.unwrap();
     session.shutdown().await.unwrap();
     let r = requests(&dir);
+    assert_eq!(r[2]["params"]["ephemeral"], false);
     assert_eq!(r[4]["method"], "thread/start");
+    assert_eq!(r[4]["params"]["ephemeral"], false);
     assert_eq!(r[4]["params"]["model"], "gpt");
     assert_eq!(r[4]["params"]["modelProvider"], "openai");
     assert_eq!(r[4]["params"]["config"]["model_reasoning_effort"], "high");

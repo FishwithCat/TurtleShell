@@ -43,6 +43,7 @@ mod markdown;
 mod model_picker;
 mod paths;
 mod picker;
+mod resume;
 mod slash;
 mod theme;
 mod transcript;
@@ -240,6 +241,36 @@ async fn chat_loop(
                 }
                 continue;
             }
+            Action::ChooseChat => {
+                chat.picker = Some(Picker::Resume(resume::ResumePicker::new(
+                    info.cwd.clone(),
+                    connected.as_ref(),
+                )));
+            }
+            Action::Resume(saved) => {
+                let permissions = match connected.as_ref() {
+                    Some(session) => session.permission_override(),
+                    None => info.permissions,
+                };
+                let mut resumed = None;
+                action = chat
+                    .prepare_chat(terminal, &mut events, Wait::Resume, async |key| {
+                        resumed = Some(saved.resume(&info.cwd, permissions, key.as_ref()).await?);
+                        Ok(())
+                    })
+                    .await?;
+                if let Some((session, updates)) = resumed {
+                    info = session.info().clone();
+                    pending_model = false;
+                    if let Some(previous) = connected.replace(session) {
+                        tokio::spawn(previous.shutdown());
+                    }
+                    for update in updates {
+                        chat.update(update);
+                    }
+                }
+                continue;
+            }
             Action::ChooseModel => match catalog.open(&info, connected.as_ref()) {
                 Ok(picker) => chat.picker = Some(Picker::Model(picker)),
                 Err(error) => chat.error(error),
@@ -310,15 +341,20 @@ async fn chat_loop(
                     chat.diff.update(result);
                     break Action::None;
                 }
-                models = async {
-                    if let Some(Picker::Model(picker)) = &mut chat.picker
-                        && let Some(refresh) = &mut picker.refresh {
-                        return refresh.await;
-                    }
-                    std::future::pending().await
-                } => {
-                    if let Some(Picker::Model(picker)) = &mut chat.picker {
-                        catalog.refreshed(picker, &info, connected.as_ref(), models);
+                result = Picker::load(&mut chat.picker) => {
+                    match (&mut chat.picker, result) {
+                        (Some(Picker::Model(picker)), picker::Loaded::Models(models)) => {
+                            catalog.refreshed(picker, &info, connected.as_ref(), models);
+                        }
+                        (Some(Picker::Resume(picker)), picker::Loaded::Chats(Ok(chats))) => {
+                            picker.loading = None;
+                            picker.chats = chats;
+                        }
+                        (_, picker::Loaded::Chats(Err(error))) => {
+                            chat.picker = None;
+                            chat.error(error);
+                        }
+                        _ => unreachable!(),
                     }
                     break Action::None;
                 }
@@ -428,6 +464,8 @@ enum Action {
     None,
     Send,
     ChooseModel,
+    ChooseChat,
+    Resume(Box<crate::session::SavedChat>),
     ChoosePermissions,
     CyclePermissions,
     ApplyPermissions(Permissions),
@@ -444,6 +482,13 @@ enum Wait {
     Switch,
     Summarize,
     New,
+    Resume,
+}
+
+enum WaitOutcome {
+    Ready(Result<()>, Action),
+    Cancelled,
+    Quit,
 }
 
 impl Chat {
@@ -454,9 +499,10 @@ impl Chat {
         wait: Wait,
         mut start: impl AsyncFnMut(Option<Secret>) -> Result<()>,
     ) -> Result<Action> {
-        // Keep the previous conversation intact until /new succeeds.
+        // Keep the previous conversation intact until the new thread is ready.
+        let replacing = matches!(wait, Wait::New | Wait::Resume);
         let mut next = Chat::default();
-        let mut queued = if wait == Wait::New {
+        let mut queued = if replacing {
             Action::None
         } else {
             Action::Send
@@ -464,21 +510,21 @@ impl Chat {
         let mut key = None;
         loop {
             let retry = key.is_some();
-            let view = if wait == Wait::New {
-                &mut next
-            } else {
-                &mut *self
-            };
-            let Some((result, action)) = view
+            let view = if replacing { &mut next } else { &mut *self };
+            let result = match view
                 .wait_for_chat(terminal, events, start(key), queued, wait)
                 .await?
-            else {
-                return Ok(Action::Quit);
+            {
+                WaitOutcome::Quit => return Ok(Action::Quit),
+                WaitOutcome::Cancelled => break,
+                WaitOutcome::Ready(result, action) => {
+                    queued = action;
+                    result
+                }
             };
-            queued = action;
             match result {
                 Ok(()) => {
-                    if wait == Wait::New {
+                    if replacing {
                         next.diff = mem::take(&mut self.diff);
                         *self = next;
                     }
@@ -487,25 +533,26 @@ impl Chat {
                 Err(err)
                     if err.is::<MissingKey>()
                         && !retry
-                        && (queued == Action::Send || wait == Wait::New) =>
+                        && (queued == Action::Send || replacing) =>
                 {
                     key = request_key(terminal, events).await?;
                     if key.is_some() {
                         continue;
                     }
                 }
-                Err(err) if wait == Wait::New => {
+                Err(err) if replacing => {
                     self.error(anyhow::anyhow!("Still in the previous chat. {err}"))
                 }
                 Err(err) => self.error(err),
             }
-            // Never send a queued draft to the previous provider on failure.
-            if wait == Wait::New {
-                self.draft = next.draft;
-                self.slash = next.slash;
-            }
-            return Ok(Action::None);
+            break;
         }
+        // Never send a queued draft to the previous provider on failure.
+        if replacing {
+            self.draft = next.draft;
+            self.slash = next.slash;
+        }
+        Ok(Action::None)
     }
 
     async fn wait_for_chat(
@@ -515,7 +562,7 @@ impl Chat {
         start: impl Future<Output = Result<()>>,
         mut queued: Action,
         wait: Wait,
-    ) -> Result<Option<(Result<()>, Action)>> {
+    ) -> Result<WaitOutcome> {
         // Pin one request across redraws. Never cancel an RPC on a client we will reuse.
         let mut start = std::pin::pin!(start);
         self.busy_since = Some(Instant::now());
@@ -530,18 +577,25 @@ impl Chat {
                 _ = tokio::time::sleep(TICK) => {},
                 result = &mut start => {
                     self.busy_since = None;
-                    return Ok(Some((result, queued)));
+                    return Ok(WaitOutcome::Ready(result, queued));
                 }
                 event = events.next() => {
                     let event = event.context("Terminal input closed")??;
+                    if wait == Wait::Resume && let Event::Key(key) = &event
+                        && key.code == KeyCode::Esc && key.kind != KeyEventKind::Release
+                        && queued == Action::None && !self.slash_open()
+                    {
+                        // Resume uses its own client, so dropping this future is safe.
+                        return Ok(WaitOutcome::Cancelled);
+                    }
                     queued = self.connecting_input(event, queued);
                     match queued {
-                        Action::Quit => return Ok(None),
+                        Action::Quit => return Ok(WaitOutcome::Quit),
                         Action::New if wait == Wait::New => queued = Action::None,
                         Action::None if wait == Wait::Connect => {
                             // No live RPC stream to preserve. Drop the candidate client immediately.
                             self.busy_since = None;
-                            return Ok(Some((Ok(()), Action::None)));
+                            return Ok(WaitOutcome::Cancelled);
                         }
                         Action::PasteImage => {
                             self.paste_image().await;
@@ -602,6 +656,7 @@ impl Chat {
             Action::New => "new chat queued",
             Action::Send => "message queued",
             Action::ChooseModel => "model picker queued",
+            Action::ChooseChat => "chat picker queued",
             Action::ChoosePermissions | Action::CyclePermissions => "permissions queued",
             _ => "",
         };
@@ -613,6 +668,8 @@ impl Chat {
         }
         line.push_span(match wait {
             Wait::New => "starting new chat…",
+            Wait::Resume if pending.is_empty() => "resuming chat…  Esc cancel",
+            Wait::Resume => "resuming chat…",
             Wait::Connect => "connecting…",
             Wait::Switch => "switching model…",
             Wait::Summarize => "summarizing older turns before switching…",
@@ -907,6 +964,7 @@ impl Chat {
             self.status.clear();
         }
         match update {
+            Update::UserMessage(text) => self.messages.push(Role::User, text),
             Update::Delta { item_id, text } => self.messages.delta(item_id, text),
             Update::AgentMessage { item_id, text } => {
                 self.messages.complete(item_id, text);
@@ -2169,6 +2227,96 @@ mod tests {
         assert_eq!(chat.draft.text, "unsent");
     }
 
+    #[test]
+    fn resume_picker_handles_loading_empty_selection_and_cancel() {
+        let mut chat = Chat::default();
+        finish_reply(&mut chat, "current answer");
+        chat.handle(Event::Paste("/res".into()));
+        assert!(render(&mut chat, 80, 14).join("").contains("❯ /resume"));
+        assert_eq!(chat.handle(key(KeyCode::Enter)), Action::ChooseChat);
+        assert!(chat.draft.text.is_empty());
+        chat.picker = Some(Picker::Resume(resume::ResumePicker::new(
+            "/work".into(),
+            None,
+        )));
+        assert!(render(&mut chat, 80, 14).join("").contains("Loading chats"));
+        assert_eq!(chat.handle(key(KeyCode::Enter)), Action::None);
+        let Some(Picker::Resume(picker)) = &mut chat.picker else {
+            panic!()
+        };
+        picker.loading = None;
+        assert!(
+            render(&mut chat, 80, 14)
+                .join("")
+                .contains("No other saved chats")
+        );
+        chat.handle(key(KeyCode::Esc));
+        assert!(chat.picker.is_none());
+        assert!(
+            render(&mut chat, 80, 14)
+                .join("")
+                .contains("current answer")
+        );
+
+        let mut picker = resume::ResumePicker::new("/work".into(), None);
+        picker.loading = None;
+        picker.chats = serde_json::from_value(serde_json::json!([
+            {"id":"one", "cwd":"/work", "name":"Named chat", "preview":"fallback"},
+            {"id":"two", "cwd":"/work", "preview":"上次\n讨论", "model":"gpt"}
+        ]))
+        .unwrap();
+        chat.picker = Some(Picker::Resume(picker));
+        chat.handle(key(KeyCode::Up));
+        let screen = render(&mut chat, 80, 14).join("");
+        assert!(
+            screen.contains("Named chat")
+                && screen.replace(' ', "").contains("上次讨论")
+                && screen.contains("gpt · two")
+        );
+        assert!(
+            matches!(chat.handle(key(KeyCode::Enter)), Action::Resume(saved) if saved.id == "two")
+        );
+        assert!(chat.picker.is_none());
+    }
+
+    #[tokio::test]
+    async fn cancelled_or_failed_resume_preserves_chat_and_unsent_draft() {
+        let mut terminal = Terminal::new(TestBackend::new(80, 16)).unwrap();
+        let mut chat = Chat::default();
+        finish_reply(&mut chat, "current answer");
+        let mut events = futures_util::stream::iter([
+            Ok(Event::Paste("queued".into())),
+            Ok(key(KeyCode::Enter)),
+            Ok(key(KeyCode::Esc)),
+            Ok(key(KeyCode::Esc)),
+        ]);
+        let action = chat
+            .prepare_chat(&mut terminal, &mut events, Wait::Resume, async |_| {
+                std::future::pending().await
+            })
+            .await
+            .unwrap();
+        assert_eq!(action, Action::None);
+        assert_eq!(chat.draft.text, "queued");
+        assert!(
+            render(&mut chat, 80, 16)
+                .join("")
+                .contains("current answer")
+        );
+
+        chat.draft = Draft::default();
+        let mut events = futures_util::stream::pending();
+        let action = chat
+            .prepare_chat(&mut terminal, &mut events, Wait::Resume, async |_| {
+                anyhow::bail!("unavailable")
+            })
+            .await
+            .unwrap();
+        assert_eq!(action, Action::None);
+        let screen = render(&mut chat, 80, 16).join("");
+        assert!(screen.contains("current answer") && screen.contains("unavailable"));
+    }
+
     #[tokio::test]
     async fn new_is_idle_only_and_clears_the_chat_view() {
         let mut chat = Chat::default();
@@ -2750,7 +2898,14 @@ mod tests {
     fn steering_skips_local_commands_blank_input_and_stopping_turns() {
         let mut chat = Chat::default();
         chat.started("turn".into());
-        for text in ["  ", " /new ", "/model", "/effort", "/permissions"] {
+        for text in [
+            "  ",
+            " /new ",
+            "/model",
+            "/effort",
+            "/permissions",
+            "/resume",
+        ] {
             chat.draft.insert(text);
             assert_eq!(chat.handle(key(KeyCode::Enter)), Action::None);
             assert_eq!(chat.draft.text, text);

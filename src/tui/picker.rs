@@ -12,13 +12,34 @@ use super::{Action, ModelPicker, Permissions, SessionInfo, T, theme};
 
 pub(super) enum Picker {
     Model(ModelPicker),
+    Resume(super::resume::ResumePicker),
     Permissions(Permissions),
 }
 
+pub(super) enum Loaded {
+    Models(anyhow::Result<Vec<crate::session::Model>>),
+    Chats(anyhow::Result<Vec<crate::session::SavedChat>>),
+}
+
 impl Picker {
+    pub async fn load(picker: &mut Option<Self>) -> Loaded {
+        if let Some(Self::Model(model)) = picker
+            && let Some(refresh) = &mut model.refresh
+        {
+            return Loaded::Models(refresh.await);
+        }
+        if let Some(Self::Resume(resume)) = picker
+            && let Some(loading) = &mut resume.loading
+        {
+            return Loaded::Chats(loading.await);
+        }
+        std::future::pending().await
+    }
+
     pub fn handle(&mut self, code: KeyCode) -> Option<Action> {
         match self {
             Self::Model(model) => model.handle(code),
+            Self::Resume(picker) => picker.handle(code),
             Self::Permissions(mode) => {
                 let modes = Permissions::value_variants();
                 let index = modes.iter().position(|m| m == mode).unwrap();
@@ -40,6 +61,7 @@ impl Picker {
     pub fn draw(&self, frame: &mut Frame, area: Rect, info: &SessionInfo) {
         match self {
             Self::Model(model) => model.draw(frame, area, info),
+            Self::Resume(picker) => picker.draw(frame, area),
             Self::Permissions(selected) => selected.draw(frame, area, info.permissions),
         }
     }

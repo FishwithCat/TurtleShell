@@ -15,7 +15,7 @@ struct Command {
     action: Action,
 }
 
-const COMMANDS: [Command; 4] = [
+const COMMANDS: [Command; 5] = [
     Command {
         name: "/model",
         description: "Choose a model",
@@ -30,6 +30,11 @@ const COMMANDS: [Command; 4] = [
         name: "/permissions",
         description: "Choose an access level",
         action: Action::ChoosePermissions,
+    },
+    Command {
+        name: "/resume",
+        description: "Resume a saved chat",
+        action: Action::ChooseChat,
     },
     Command {
         name: "/new",

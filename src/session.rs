@@ -14,6 +14,8 @@ use crate::{
 mod deepseek;
 pub use deepseek::MissingKey;
 mod history;
+mod resume;
+pub use resume::SavedChat;
 #[cfg(all(test, unix))]
 pub(crate) mod tests;
 use history::History;
@@ -24,6 +26,7 @@ pub enum Input<'a> {
 }
 
 pub enum Update {
+    UserMessage(String),
     Delta {
         item_id: String,
         text: String,
@@ -225,7 +228,15 @@ impl Model {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Open<'a> {
+    Prompt,
+    Chat,
+    Resume(&'a SavedChat),
+}
+
 struct Thread {
+    ephemeral: bool,
     id: String,
     info: SessionInfo,
     deepseek: Option<deepseek::Setup>,
@@ -253,30 +264,21 @@ impl Session {
     ) -> Result<Self> {
         // Let Codex inherit the working directory. An explicit thread/start cwd can grant trust.
         let client = Client::start(&cwd, interactive).await?;
-        let mut session = Self::connect(client, cwd, model, effort, input).await?;
-        if let Some(mode) = permissions {
-            session.set_permissions(mode).await?;
-        }
-        Ok(session)
+        let info = SessionInfo::initial(cwd, model, effort, permissions);
+        Ok(Self::connect(client, &info, Open::Prompt, input).await?.0)
     }
 
     async fn connect(
         mut client: Client,
-        cwd: PathBuf,
-        model: Option<String>,
-        effort: Option<String>,
+        info: &SessionInfo,
+        mode: Open<'_>,
         input: Option<&Secret>,
-    ) -> Result<Self> {
-        let provider = model
-            .as_deref()
-            .is_some_and(deepseek::is_model)
-            .then_some(deepseek::ID);
-        let (thread, replacement) = Thread::start(
+    ) -> Result<(Self, Vec<Update>)> {
+        let (thread, replacement, response) = Thread::open(
             &mut client,
-            cwd,
-            provider,
-            model.as_deref(),
-            effort.as_deref(),
+            info.cwd.clone(),
+            &info.selection(),
+            mode,
             input,
         )
         .await?;
@@ -296,23 +298,37 @@ impl Session {
             answer: None,
             patches: HashMap::new(),
         };
+        let updates = match mode {
+            Open::Resume(saved) => saved.restore(&mut session, response).await?,
+            _ => {
+                session.prepare_model(info.effort.as_deref(), input).await?;
+                Vec::new()
+            }
+        };
+        if let Some(permissions) = info.permissions {
+            session.set_permissions(permissions).await?;
+        }
+        Ok((session, updates))
+    }
+
+    async fn prepare_model(&mut self, effort: Option<&str>, input: Option<&Secret>) -> Result<()> {
         // Without -m we only learn the configured provider from thread/start.
         // Apply the same credential lookup before sending the first message.
-        if session.thread.needs_deepseek_setup(&session.info().model) {
-            let mut selected = session.info().selection();
+        if self.thread.needs_deepseek_setup(&self.info().model) {
+            let mut selected = self.info().selection();
             if effort.is_some() {
-                selected.effort = effort.clone();
+                selected.effort = effort.map(str::to_owned);
             }
-            session.replace_thread(selected, input, false).await?;
+            self.replace_thread(selected, input, false).await?;
         }
         // Codex accepts arbitrary effort strings at thread creation. Check known models
         // before sending a prompt, without restricting unlisted custom models.
         if let Some(level) = effort
-            && let Some(model) = session
+            && let Some(model) = self
                 .active_models()
                 .await?
                 .iter()
-                .find(|m| m.name == session.info().model)
+                .find(|m| m.name == self.info().model)
         {
             ensure!(
                 model.efforts.iter().any(|e| e.name == level),
@@ -320,7 +336,7 @@ impl Session {
                 model.name,
             );
         }
-        Ok(session)
+        Ok(())
     }
 
     pub fn info(&self) -> &SessionInfo {
@@ -411,12 +427,16 @@ impl Session {
         input: Option<&Secret>,
         replay: bool,
     ) -> Result<()> {
-        let (mut candidate, mut replacement) = Thread::start(
+        let mode = if self.thread.ephemeral {
+            Open::Prompt
+        } else {
+            Open::Chat
+        };
+        let (mut candidate, mut replacement, _) = Thread::open(
             &mut self.client,
             self.thread.info.cwd.clone(),
-            selection.provider.as_deref(),
-            Some(&selection.model),
-            selection.effort.as_deref(),
+            &selection,
+            mode,
             input,
         )
         .await?;
@@ -573,6 +593,30 @@ impl Session {
         self.notification(field(&event, "method")?, &event["params"], turn_id)
     }
 
+    fn completed_item(&mut self, item: &Value) -> Result<Option<Update>> {
+        self.history.tool(item);
+        if item["type"] == "agentMessage" {
+            // Single-prompt output and replay use only the final answer.
+            let text = field(item, "text")?.to_owned();
+            self.answer = Some(text.clone());
+            return Ok(Some(Update::AgentMessage {
+                item_id: item["id"].as_str().map(str::to_owned),
+                text,
+            }));
+        }
+        let update = activity(item, true);
+        // An image-only turn may have no agent message. A later text answer wins.
+        if let Some(Update::Activity {
+            activity: Activity::GeneratedImage(path),
+            state: ActivityState::Completed,
+            ..
+        }) = &update
+        {
+            self.answer.get_or_insert_with(|| path.clone());
+        }
+        Ok(update)
+    }
+
     fn notification(
         &mut self,
         method: &str,
@@ -628,28 +672,10 @@ impl Session {
                     return Ok(None);
                 }
                 if completed {
-                    self.history.tool(item);
-                    if item["type"] == "agentMessage" {
-                        // Single-prompt output and replay use only the final answer.
-                        let text = field(item, "text")?.to_owned();
-                        self.answer = Some(text.clone());
-                        return Ok(Some(Update::AgentMessage {
-                            item_id: item["id"].as_str().map(str::to_owned),
-                            text,
-                        }));
-                    }
+                    self.completed_item(item)
+                } else {
+                    Ok(activity(item, false))
                 }
-                let update = activity(item, completed);
-                // An image-only turn may have no agent message. A later text answer wins.
-                if let Some(Update::Activity {
-                    activity: Activity::GeneratedImage(path),
-                    state: ActivityState::Completed,
-                    ..
-                }) = &update
-                {
-                    self.answer.get_or_insert_with(|| path.clone());
-                }
-                Ok(update)
             }
             "error" if current(&p["turnId"]) => {
                 let message = field(&p["error"], "message")?.to_owned();
@@ -700,15 +726,8 @@ impl SessionInfo {
     }
 
     pub async fn start(&self, key: Option<&Secret>) -> Result<Session> {
-        Session::start(
-            self.cwd.clone(),
-            (!self.model.is_empty()).then(|| self.model.clone()),
-            self.effort.clone(),
-            self.permissions,
-            true,
-            key,
-        )
-        .await
+        let client = Client::start(&self.cwd, true).await?;
+        Ok(Session::connect(client, self, Open::Chat, key).await?.0)
     }
 
     pub fn selection(&self) -> Selection {
@@ -743,18 +762,30 @@ impl Thread {
             && deepseek::is_model(model)
     }
 
-    async fn start(
+    async fn open(
         client: &mut Client,
         cwd: PathBuf,
-        provider: Option<&str>,
-        model: Option<&str>,
-        effort: Option<&str>,
+        selection: &Selection,
+        mode: Open<'_>,
         input: Option<&Secret>,
-    ) -> Result<(Self, Option<Client>)> {
-        let mut params = json!({"ephemeral":true});
-        if client.interactive {
-            params["experimentalRawEvents"] = true.into();
-        }
+    ) -> Result<(Self, Option<Client>, Value)> {
+        let provider = selection.provider.as_deref();
+        let model = (!selection.model.is_empty()).then_some(selection.model.as_str());
+        let effort = selection.effort.as_deref();
+        let ephemeral = matches!(mode, Open::Prompt);
+        let (method, mut params) = match mode {
+            Open::Resume(saved) => (
+                "thread/resume",
+                json!({"threadId":saved.id,"excludeTurns":saved.paginated()}),
+            ),
+            _ => {
+                let mut params = json!({"ephemeral":ephemeral});
+                if client.interactive {
+                    params["experimentalRawEvents"] = true.into();
+                }
+                ("thread/start", params)
+            }
+        };
         if let Some(id) = provider {
             params["modelProvider"] = id.into();
         }
@@ -772,7 +803,7 @@ impl Thread {
             (None, None)
         };
         let client = replacement.as_mut().unwrap_or(client);
-        let response = client.call("thread/start", params).await?;
+        let response = client.call(method, params).await?;
         let thread_id = field(&response["thread"], "id")?.to_owned();
         let info = SessionInfo {
             permissions: Permissions::from_policy(
@@ -788,18 +819,19 @@ impl Thread {
                 .map(str::to_owned),
         };
         let thread = Self {
+            ephemeral,
             id: thread_id,
             info,
             deepseek,
         };
         if provider.is_some()
             && (thread.info.provider.as_deref() != provider
-                || Some(thread.info.model.as_str()) != model)
+                || model.is_some_and(|m| m != thread.info.model))
         {
             thread.unsubscribe(client).await;
             anyhow::bail!("Codex did not select the requested provider and model.");
         }
-        Ok((thread, replacement))
+        Ok((thread, replacement, response))
     }
 
     // Use Codex's tool-free compaction operation on an isolated copy of just
@@ -853,7 +885,7 @@ impl Thread {
     }
 
     async fn unsubscribe(self, client: &mut Client) {
-        // Let Codex unload the unused ephemeral thread. Failure to clean up must
+        // Let Codex unload the unused thread. Failure to clean up must
         // not roll back a successful transfer or mask a replay error.
         let _ = client
             .call("thread/unsubscribe", json!({"threadId":self.id}))
