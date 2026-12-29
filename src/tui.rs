@@ -2871,6 +2871,95 @@ mod tests {
     }
 
     #[test]
+    fn ctrl_k_deletes_one_logical_line_and_keeps_other_pastes() {
+        let mut chat = Chat::default();
+        chat.draft.insert("前\n");
+        chat.draft.paste_image(vec![1]);
+        chat.draft.insert(&"很长的一行".repeat(10));
+        let middle = chat.draft.cursor;
+        chat.draft.paste("discard\n".repeat(20));
+        chat.draft.insert("\n");
+        chat.draft.paste_image(vec![2]);
+        chat.draft.insert("\n");
+        chat.draft.cursor = middle;
+        render(&mut chat, 40, 16);
+        let delete = Event::Key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL));
+        assert_eq!(chat.handle(delete.clone()), Action::None);
+        assert_eq!(chat.draft.text, "前\n[Image]\n");
+        assert_eq!(chat.draft.cursor, "前\n".len());
+        assert!(matches!(
+            chat.draft.expanded().as_slice(),
+            [Input::Text(before), Input::Image([2]), Input::Text(after)]
+                if before == "前\n" && after == "\n"
+        ));
+        chat.handle(key(KeyCode::End));
+        chat.handle(key(KeyCode::Right));
+        chat.handle(delete.clone());
+        assert_eq!(chat.draft.text, "前\n[Image]");
+        chat.handle(delete.clone());
+        assert_eq!(chat.draft.text, "前");
+        assert_eq!(chat.draft.cursor, "前".len());
+        chat.handle(delete.clone());
+        chat.handle(delete);
+        assert!(chat.draft.text.is_empty());
+        assert_eq!(chat.draft.cursor, 0);
+    }
+
+    #[test]
+    fn terminal_shortcuts_move_by_line_character_and_word() {
+        let mut chat = Chat::default();
+        chat.draft.insert("前\ne\u{301} 中文/test_1\n后");
+        chat.handle(key(KeyCode::Home));
+        chat.handle(key(KeyCode::Left));
+        let ctrl = |c| Event::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL));
+        chat.handle(ctrl('a'));
+        assert_eq!(chat.draft.cursor, "前\n".len());
+        chat.handle(ctrl('f'));
+        assert_eq!(chat.draft.cursor, "前\ne\u{301}".len());
+        chat.handle(ctrl('b'));
+        assert_eq!(chat.draft.cursor, "前\n".len());
+        chat.handle(ctrl('e'));
+        assert_eq!(chat.draft.cursor, "前\ne\u{301} 中文/test_1".len());
+        for (modifier, left, right) in [
+            (KeyModifiers::ALT, KeyCode::Char('b'), KeyCode::Char('f')),
+            (KeyModifiers::ALT, KeyCode::Left, KeyCode::Right),
+            (KeyModifiers::CONTROL, KeyCode::Left, KeyCode::Right),
+        ] {
+            for (code, prefix) in [
+                (left, "前\ne\u{301} 中文/"),
+                (left, "前\ne\u{301} "),
+                (left, "前\n"),
+                (right, "前\ne\u{301}"),
+                (right, "前\ne\u{301} 中文"),
+                (right, "前\ne\u{301} 中文/test_1"),
+            ] {
+                chat.handle(Event::Key(KeyEvent::new(code, modifier)));
+                assert_eq!(chat.draft.cursor, prefix.len());
+            }
+        }
+    }
+
+    #[test]
+    fn word_motion_treats_paste_labels_as_whole_words() {
+        let mut chat = Chat::default();
+        chat.draft.insert("one ");
+        chat.draft.paste("long\n".repeat(12));
+        chat.draft.paste_image(vec![1]);
+        chat.draft.insert(" two");
+        let label_end = "one [Pasted 12 lines]".len();
+        let image_end = label_end + "[Image]".len();
+        for i in [image_end + 1, label_end, 4, 0, 0] {
+            chat.handle(Event::Key(KeyEvent::new(KeyCode::Left, KeyModifiers::ALT)));
+            assert_eq!(chat.draft.cursor, i);
+        }
+        let end = chat.draft.text.len();
+        for i in [3, label_end, image_end, end, end] {
+            chat.handle(Event::Key(KeyEvent::new(KeyCode::Right, KeyModifiers::ALT)));
+            assert_eq!(chat.draft.cursor, i);
+        }
+    }
+
+    #[test]
     fn paste_and_edit_multiline_unicode_without_submitting() {
         let mut chat = Chat::default();
         assert_eq!(chat.handle(key(KeyCode::Enter)), Action::None);

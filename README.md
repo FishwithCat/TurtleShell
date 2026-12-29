@@ -149,9 +149,11 @@ Use the mouse wheel or trackpad to scroll the pane under the pointer without cha
 | `/new` in idle chat | Start a fresh conversation with the selected model |
 | Shift+Enter, Alt+Enter or Ctrl+J in chat | Insert a newline without sending |
 | Ctrl+V in chat | Paste an image from the local clipboard |
-| Left / Right | Move the cursor in chat |
-| Home / End | Move to the start or end of the current line |
-| Ctrl+U | Clear the draft |
+| Left / Right or Ctrl+B / Ctrl+F | Move back or forward one character in chat |
+| Alt+B / Alt+F, Alt+Left / Alt+Right or Ctrl+Left / Ctrl+Right | Move back to the start of a word or forward to the end of a word |
+| Home / End or Ctrl+A / Ctrl+E | Move to the start or end of the current line |
+| Ctrl+K | Delete the entire current line, including any automatically wrapped rows |
+| Ctrl+U | Clear the entire draft |
 | Page Up / Page Down in chat | Scroll chat by one page |
 | Up / Down in chat | Move between draft lines or scroll history at the top or bottom of the draft |
 | Esc in chat | Clear a selection, cancel an active reply or exit an idle chat |
