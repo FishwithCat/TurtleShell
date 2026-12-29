@@ -54,11 +54,12 @@ impl SavedChat {
     pub async fn resume(
         &self,
         cwd: &Path,
+        warmup: Option<Warmup>,
         permissions: Option<Permissions>,
         key: Option<&Secret>,
     ) -> Result<(Session, Vec<Update>)> {
         ensure!(self.cwd == cwd, "This chat belongs to another directory.");
-        let client = Client::start(cwd, true).await?;
+        let client = Client::for_chat(cwd, warmup).await?;
         self.resume_with(client, permissions, key).await
     }
 

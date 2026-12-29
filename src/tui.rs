@@ -30,7 +30,7 @@ use crate::{
     Session, Update,
     credentials::{self, Secret},
     prompt::{Prompt, Reply},
-    rpc::{NoActiveTurn, RequestId},
+    rpc::{NoActiveTurn, RequestId, Warmup},
     session::{MissingKey, Permissions, Selection, SessionInfo},
 };
 
@@ -179,6 +179,9 @@ async fn chat_loop(
     let mut action = Action::None;
     let mut catalog = model_picker::Catalog::default();
     let mut defaults = tokio::task::spawn_blocking(model_picker::Defaults::read).fuse();
+    // Warm only the transport. The first send or resume chooses the thread
+    // and its settings, even if the user changed them during initialization.
+    let mut warmup = Some(Warmup::start(info.cwd.clone()));
     let mut reveal_tasks = tokio::task::JoinSet::new();
     let mut changes = std::pin::pin!(crate::diff::watch(info.cwd.clone()));
     // Until the first send, info holds only local options. Later a selection
@@ -232,7 +235,7 @@ async fn chat_loop(
                         }
                         Some(session) => session.set_model(info.selection(), key.as_ref()).await,
                         None => {
-                            *connected = Some(info.start(key.as_ref()).await?);
+                            *connected = Some(info.start(warmup.take(), key.as_ref()).await?);
                             Ok(())
                         }
                     })
@@ -257,7 +260,11 @@ async fn chat_loop(
                 let mut resumed = None;
                 action = chat
                     .prepare_chat(terminal, &mut events, Wait::Resume, async |key| {
-                        resumed = Some(saved.resume(&info.cwd, permissions, key.as_ref()).await?);
+                        resumed = Some(
+                            saved
+                                .resume(&info.cwd, warmup.take(), permissions, key.as_ref())
+                                .await?,
+                        );
                         Ok(())
                     })
                     .await?;

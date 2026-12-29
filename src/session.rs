@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use crate::{
     credentials::Secret,
     prompt::{FileUpdateChange, Prompt, Reply},
-    rpc::{Client, RequestId},
+    rpc::{Client, RequestId, Warmup},
 };
 
 mod deepseek;
@@ -728,8 +728,8 @@ impl SessionInfo {
         }
     }
 
-    pub async fn start(&self, key: Option<&Secret>) -> Result<Session> {
-        let client = Client::start(&self.cwd, true).await?;
+    pub async fn start(&self, warmup: Option<Warmup>, key: Option<&Secret>) -> Result<Session> {
+        let client = Client::for_chat(&self.cwd, warmup).await?;
         Ok(Session::connect(client, self, Open::Chat, key).await?.0)
     }
 

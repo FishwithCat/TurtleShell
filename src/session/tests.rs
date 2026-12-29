@@ -2,7 +2,7 @@
 use super::*;
 use std::{fs, os::unix::fs::PermissionsExt};
 
-pub(super) async fn client(dir: &tempfile::TempDir, script: &str) -> Client {
+pub(crate) async fn client(dir: &tempfile::TempDir, script: &str) -> Client {
     let exe = dir.path().join("codex");
     fs::write(
         &exe,

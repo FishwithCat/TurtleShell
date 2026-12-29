@@ -45,6 +45,22 @@ pub struct Client {
     events: VecDeque<Value>,
 }
 
+// Dropping a bare JoinHandle detaches the task. Esc and quit should instead
+// drop the in-flight client (and its kill_on_drop child).
+pub struct Warmup(JoinHandle<Result<Client>>);
+
+impl Warmup {
+    pub fn start(cwd: PathBuf) -> Self {
+        Self(tokio::spawn(async move { Client::start(&cwd, true).await }))
+    }
+}
+
+impl Drop for Warmup {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 fn codex_path() -> PathBuf {
     if let Some(path) = std::env::var_os("TSH_CODEX").filter(|p| !p.is_empty()) {
         return path.into();
@@ -69,6 +85,24 @@ fn codex_path() -> PathBuf {
 }
 
 impl Client {
+    pub async fn for_chat(cwd: &Path, warmup: Option<Warmup>) -> Result<Self> {
+        if let Some(mut warmup) = warmup {
+            // Retry a failed background launch on demand. If the user already
+            // waited for initialization, don't make them wait through it twice.
+            let finished = warmup.0.is_finished();
+            match (&mut warmup.0).await? {
+                Ok(mut client) => {
+                    if client.child.try_wait()?.is_none() {
+                        return Ok(client);
+                    }
+                }
+                Err(error) if !finished => return Err(error),
+                Err(_) => {}
+            }
+        }
+        Self::start(cwd, true).await
+    }
+
     pub async fn start(cwd: &Path, interactive: bool) -> Result<Self> {
         let api_key = std::env::var("CODEX_API_KEY")
             .ok()
@@ -284,5 +318,66 @@ impl Client {
             Err(_) => self.child.kill().await?,
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures_util::FutureExt;
+
+    #[tokio::test]
+    async fn cancelling_first_send_aborts_initialization() {
+        let warmup = Warmup(tokio::spawn(std::future::pending()));
+        let task = warmup.0.abort_handle();
+        let connect = Client::for_chat(Path::new("."), Some(warmup));
+        // Poll once, then drop the pending connection as Esc would.
+        assert!(connect.now_or_never().is_none());
+        tokio::task::yield_now().await;
+        assert!(task.is_finished());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn first_send_reuses_the_warm_client_with_current_settings() {
+        use crate::session::{
+            Permissions, SessionInfo,
+            tests::{client, requests},
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let server = client(
+            &dir,
+            r#"
+receive
+echo '{"id":2,"result":{"thread":{"id":"t"},"model":"chosen"}}'
+receive
+echo '{"id":3,"result":{}}'
+receive
+echo '{"id":4,"result":{"turn":{"id":"first"}}}'
+"#,
+        )
+        .await;
+        let warmup = Warmup(tokio::spawn(async move { Ok(server) }));
+        let mut info = SessionInfo::initial(dir.path().into(), None, None, None);
+        info.model = "chosen".into();
+        info.permissions = Some(Permissions::Workspace);
+        let mut session = info.start(Some(warmup), None).await.unwrap();
+        session.start_turn("hello".into()).await.unwrap();
+        session.shutdown().await.unwrap();
+
+        let sent = requests(&dir);
+        assert_eq!(
+            sent.iter().map(|m| &m["method"]).collect::<Vec<_>>(),
+            [
+                "initialize",
+                "initialized",
+                "thread/start",
+                "thread/settings/update",
+                "turn/start"
+            ]
+        );
+        assert_eq!(sent[2]["params"]["model"], "chosen");
+        assert_eq!(sent[3]["params"]["sandboxPolicy"]["type"], "workspaceWrite");
     }
 }
