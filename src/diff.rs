@@ -201,6 +201,12 @@ fn git(root: &Path) -> Command {
     cmd.current_dir(root)
         .arg("--no-optional-locks")
         .stdin(Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // Keep background Git scans out of the foreground group shown in terminal titles.
+        cmd.process_group(0);
+    }
     cmd
 }
 
